@@ -1,5 +1,0 @@
-{
-  "name": "LensaLink Pro — Hub Kamera Sony & Transfer Foto",
-  "description": "Hub koneksi semua seri kamera Sony (Wi-Fi Remote API, impor Galeri & File EXIF asli, Auto-Upload Google Drive).",
-  "requestFramePermissions": ["camera"]
-}

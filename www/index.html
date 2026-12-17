@@ -714,52 +714,96 @@
         : null;
     }
 
+    function showGoogleAuthErrorModal(message) {
+      openModal(`
+        <div class="space-y-4">
+          <h3 class="text-base font-extrabold" style="color:#800000;">Gagal Menghubungkan Google Drive</h3>
+          <p class="text-xs leading-relaxed break-words" style="color:#374151;">${escapeHtml(message)}</p>
+          <p class="text-[11px] leading-relaxed" style="color:#6B7280;">
+            Jika muncul kode <strong>10</strong> atau <strong>DEVELOPER_ERROR</strong>, pastikan <strong>SHA-1</strong> di Google Cloud Console sama dengan SHA-1 APK terbaru, <strong>serverClientId</strong> memakai Web Client ID, dan email sudah ditambahkan ke <strong>Test users</strong>.
+          </p>
+          <button id="closeGoogleErrModalBtn" class="w-full py-3 rounded-xl font-bold text-xs" style="background-color:#800000; color:#FFFFFF;">Tutup</button>
+        </div>
+      `);
+      setTimeout(() => {
+        const b = document.getElementById('closeGoogleErrModalBtn');
+        if (b) b.onclick = closeModal;
+      }, 0);
+    }
+
     async function signInWithNativeGoogleAuth(purpose) {
       const gAuth = getNativeGoogleAuth();
       if (!gAuth) return false;
       try {
-        try {
-          if (typeof gAuth.initialize === 'function') {
+        // Jangan panggil initialize() tanpa clientId karena bisa menimpa serverClientId dari capacitor.config.json
+        const customCid = (state.googleAccount.oauthClientId || '').trim();
+        if (customCid && typeof gAuth.initialize === 'function') {
+          try {
             await gAuth.initialize({
+              clientId: customCid,
               scopes: ['profile', 'email', 'https://www.googleapis.com/auth/drive.file'],
               grantOfflineAccess: true
             });
-          }
-        } catch (e) {}
+          } catch (e) {}
+        }
+
         const user = await gAuth.signIn();
-        const email = (user && user.email) || '';
-        const name = (user && (user.name || user.givenName)) || (email ? email.split('@')[0] : 'Pengguna Google');
-        const accessToken = (user && user.authentication && user.authentication.accessToken) || '';
+        const email = (user && (user.email || (user.profile && user.profile.email))) || '';
+        const name = (user && (user.name || user.givenName || user.displayName)) || (email ? email.split('@')[0] : 'Pengguna Google');
+        let accessToken = (user && (
+          (user.authentication && user.authentication.accessToken) ||
+          user.accessToken ||
+          ''
+        )) || '';
+
+        // Fallback: jika email kembali tapi accessToken kosong, coba refresh token sekali
+        if (!accessToken && typeof gAuth.refresh === 'function') {
+          try {
+            const refreshed = await gAuth.refresh();
+            accessToken = (refreshed && (
+              refreshed.accessToken ||
+              (refreshed.authentication && refreshed.authentication.accessToken) ||
+              ''
+            )) || '';
+          } catch (e) {}
+        }
+
         if (!email) {
-          showToast('Login Google tidak mengembalikan email.');
+          showGoogleAuthErrorModal('Akun Google dipilih, tetapi email tidak dikembalikan oleh Google Sign-In.');
           return true;
         }
-        // Simpan akun yang login & langsung sambungkan ke Google Drive MILIK EMAIL TERSEBUT
+
         state.appAccount = { loggedIn: true, email, provider: 'Google' };
         state.googleAccount.connected = Boolean(accessToken);
         state.googleAccount.email = email;
         state.googleAccount.name = name;
         state.googleAccount.accessToken = accessToken;
+
         if (accessToken) {
           const proj = getActiveProject();
           if (proj && !proj.driveFolderId) {
             await createRealDriveFolder(proj, accessToken);
           }
+        } else {
+          saveState();
+          render();
+          showGoogleAuthErrorModal('Email ' + email + ' berhasil dipilih, tetapi token akses Google Drive kosong. Pastikan scope https://www.googleapis.com/auth/drive.file aktif dan forceCodeForRefreshToken sesuai di capacitor.config.json.');
+          return true;
         }
+
         saveState();
         if (purpose === 'account') {
           state.screen = 'home';
-          showToast('Berhasil masuk & terhubung ke Drive: ' + email);
         } else {
           state.screen = 'project_settings';
           state.settingsTab = 'drive';
-          showToast(accessToken ? 'Google Drive terhubung: ' + email : 'Email tersimpan, namun token Drive kosong. Periksa scope drive.file.');
         }
         render();
         return true;
       } catch (err) {
-        const msg = err && (err.message || err.error || String(err));
-        showToast('Login Google gagal: ' + (msg || 'Periksa Client ID & SHA-1 APK'));
+        const code = err && (err.code || err.statusCode) ? ' (Kode: ' + (err.code || err.statusCode) + ')' : '';
+        const msg = err && (err.message || err.error || JSON.stringify(err));
+        showGoogleAuthErrorModal('Login Google gagal' + code + ': ' + (msg || 'Periksa Client ID & SHA-1 APK di Google Cloud Console.'));
         return true;
       }
     }

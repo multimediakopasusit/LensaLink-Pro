@@ -648,7 +648,67 @@
     // =========================================================================
     // REAL GOOGLE OAUTH 2.0 (GIS) & REAL GOOGLE DRIVE UPLOAD ENGINE
     // =========================================================================
+    function getNativeGoogleAuth() {
+      return window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.GoogleAuth
+        ? window.Capacitor.Plugins.GoogleAuth
+        : null;
+    }
+
+    async function signInWithNativeGoogleAuth(purpose) {
+      const gAuth = getNativeGoogleAuth();
+      if (!gAuth) return false;
+      try {
+        try {
+          if (typeof gAuth.initialize === 'function') {
+            await gAuth.initialize({
+              scopes: ['profile', 'email', 'https://www.googleapis.com/auth/drive.file'],
+              grantOfflineAccess: true
+            });
+          }
+        } catch (e) {}
+        const user = await gAuth.signIn();
+        const email = (user && user.email) || '';
+        const name = (user && (user.name || user.givenName)) || (email ? email.split('@')[0] : 'Pengguna Google');
+        const accessToken = (user && user.authentication && user.authentication.accessToken) || '';
+        if (!email) {
+          showToast('Login Google tidak mengembalikan email.');
+          return true;
+        }
+        // Simpan akun yang login & langsung sambungkan ke Google Drive MILIK EMAIL TERSEBUT
+        state.appAccount = { loggedIn: true, email, provider: 'Google' };
+        state.googleAccount.connected = Boolean(accessToken);
+        state.googleAccount.email = email;
+        state.googleAccount.name = name;
+        state.googleAccount.accessToken = accessToken;
+        if (accessToken) {
+          const proj = getActiveProject();
+          if (proj && !proj.driveFolderId) {
+            await createRealDriveFolder(proj, accessToken);
+          }
+        }
+        saveState();
+        if (purpose === 'account') {
+          state.screen = 'home';
+          showToast('Berhasil masuk & terhubung ke Drive: ' + email);
+        } else {
+          state.screen = 'project_settings';
+          state.settingsTab = 'drive';
+          showToast(accessToken ? 'Google Drive terhubung: ' + email : 'Email tersimpan, namun token Drive kosong. Periksa scope drive.file.');
+        }
+        render();
+        return true;
+      } catch (err) {
+        const msg = err && (err.message || err.error || String(err));
+        showToast('Login Google gagal: ' + (msg || 'Periksa Client ID & SHA-1 APK'));
+        return true;
+      }
+    }
+
     function startRealGoogleOAuth(purpose) {
+      if (getNativeGoogleAuth()) {
+        signInWithNativeGoogleAuth(purpose);
+        return true;
+      }
       const clientId = (state.googleAccount.oauthClientId || '').trim();
       if (!clientId) {
         showToast('Isi Google OAuth Client ID dulu untuk popup Google real, atau masukkan Gmail langsung.');
@@ -2327,7 +2387,11 @@ ${base64}
             render();
           }
           else if (act === 'disconnect-google') {
-            state.googleAccount = { connected: false, email: '', name: '', appsScriptUrl: '' };
+            const gAuth = getNativeGoogleAuth();
+            if (gAuth && typeof gAuth.signOut === 'function') {
+              try { await gAuth.signOut(); } catch (e) {}
+            }
+            state.googleAccount = { connected: false, email: '', name: '', oauthClientId: state.googleAccount.oauthClientId || '', accessToken: '', appsScriptUrl: '', driveFolderId: '' };
             saveState();
             state.screen = 'project_settings';
             state.settingsTab = 'drive';

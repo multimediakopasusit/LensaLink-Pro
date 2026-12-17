@@ -1,0 +1,24 @@
+{
+  "appId": "com.lensalink.pro",
+  "appName": "LensaLink Pro",
+  "webDir": "www",
+  "server": {
+    "androidScheme": "https",
+    "cleartext": true
+  },
+  "android": {
+    "allowMixedContent": true,
+    "webContentsDebuggingEnabled": false
+  },
+  "plugins": {
+    "GoogleAuth": {
+      "scopes": [
+        "profile",
+        "email",
+        "https://www.googleapis.com/auth/drive.file"
+      ],
+      "serverClientId": "ISI_WEB_CLIENT_ID_ANDA.apps.googleusercontent.com",
+      "forceCodeForRefreshToken": true
+    }
+  }
+}

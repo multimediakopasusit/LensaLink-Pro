@@ -235,6 +235,18 @@
     .splash-logo-anim { animation: splashPop 0.65s cubic-bezier(0.22, 1, 0.36, 1) forwards; }
     #splashScreen { transition: opacity 0.45s ease, visibility 0.45s ease; }
     #splashScreen.fade-out { opacity: 0; visibility: hidden; pointer-events: none; }
+  
+    @keyframes tapPulse {
+      0%, 100% { transform: scale(1); box-shadow: 0 10px 26px rgba(128, 0, 0, 0.28), 0 0 0 0 rgba(128, 0, 0, 0.30); }
+      50% { transform: scale(1.025); box-shadow: 0 14px 30px rgba(128, 0, 0, 0.34), 0 0 0 10px rgba(128, 0, 0, 0); }
+    }
+    .welcome-tap-btn {
+      animation: tapPulse 2.4s ease-in-out infinite;
+    }
+    .welcome-tap-btn:active {
+      animation: none;
+      transform: scale(0.96);
+    }
   </style>
 </head>
 <body>
@@ -409,7 +421,7 @@
     }
 
     const defaultState = {
-      screen: 'account_login', // 'account_login' | 'home' | 'project_settings' | 'google_login' | 'connect_camera' | 'live_session' | 'lainnya'
+      screen: 'account_login', // 'account_login' | 'home' | 'project_detail' | 'project_settings' | 'google_login' | 'connect_camera' | 'live_session' | 'lainnya'
       activeTab: 'beranda', // 'beranda' | 'lainnya'
       settingsTab: 'drive', // 'drive' | 'preset' | 'kompresi'
       viewMode: 'grid',
@@ -478,7 +490,7 @@
           if (!Array.isArray(merged.projects)) merged.projects = [];
           if (!merged.activeProjectId && merged.projects.length > 0) merged.activeProjectId = merged.projects[0].id;
           if (!['drive', 'preset', 'kompresi'].includes(merged.settingsTab)) merged.settingsTab = 'drive';
-          merged.screen = merged.appAccount.loggedIn ? 'home' : 'account_login';
+          merged.screen = 'account_login';
           merged.activeTab = 'beranda';
           return merged;
         }
@@ -486,13 +498,68 @@
       return JSON.parse(JSON.stringify(defaultState));
     }
 
-    function saveState() {
+    // =========================================================================
+    // PERSISTENT INDEXEDDB STORAGE (FOTO TETAP TERSIMPAN SAAT KELUAR APLIKASI)
+    // =========================================================================
+    const IDB_NAME = 'LensaLinkProDB';
+    const IDB_STORE = 'project_photos';
+
+    function openPhotoDB() {
+      return new Promise((resolve, reject) => {
+        if (!window.indexedDB) { reject(new Error('No IndexedDB')); return; }
+        const req = indexedDB.open(IDB_NAME, 1);
+        req.onupgradeneeded = (e) => {
+          const db = e.target.result;
+          if (!db.objectStoreNames.contains(IDB_STORE)) {
+            db.createObjectStore(IDB_STORE, { keyPath: 'projectId' });
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    async function persistProjectPhotos(proj) {
+      if (!proj) return;
       try {
-        localStorage.setItem('lensalink_pro_clean_v22', JSON.stringify(state));
+        const db = await openPhotoDB();
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        tx.objectStore(IDB_STORE).put({ projectId: proj.id, photos: proj.photos || [] });
+      } catch (e) {}
+    }
+
+    async function restoreAllProjectPhotos() {
+      try {
+        const db = await openPhotoDB();
+        const tx = db.transaction(IDB_STORE, 'readonly');
+        const req = tx.objectStore(IDB_STORE).getAll();
+        req.onsuccess = () => {
+          const rows = req.result || [];
+          let changed = false;
+          rows.forEach(row => {
+            const p = state.projects.find(x => x.id === row.projectId);
+            if (p && Array.isArray(row.photos) && row.photos.length > 0) {
+              p.photos = row.photos;
+              changed = true;
+            }
+          });
+          if (changed) render();
+        };
+      } catch (e) {}
+    }
+
+    function saveState() {
+      const activeProj = getActiveProject();
+      if (activeProj) persistProjectPhotos(activeProj);
+      try {
+        // Simpan metadata projek tanpa membebani kuota localStorage (foto aman di IndexedDB)
+        const meta = JSON.parse(JSON.stringify(state));
+        meta.projects.forEach(p => { p.photos = (p.photos || []).slice(0, 2); });
+        localStorage.setItem('lensalink_pro_clean_v22', JSON.stringify(meta));
       } catch (e) {
         try {
           const slim = JSON.parse(JSON.stringify(state));
-          slim.projects.forEach(p => { p.photos = p.photos.slice(0, 6); });
+          slim.projects.forEach(p => { p.photos = []; });
           localStorage.setItem('lensalink_pro_clean_v22', JSON.stringify(slim));
         } catch (err) {}
       }
@@ -523,15 +590,8 @@
       }
     }
 
-    let toastTimer = null;
     function showToast(msg) {
-      const el = document.getElementById('toast');
-      const txt = document.getElementById('toastText');
-      if (!el || !txt) return;
-      txt.textContent = msg;
-      el.classList.remove('hidden');
-      if (toastTimer) clearTimeout(toastTimer);
-      toastTimer = setTimeout(() => el.classList.add('hidden'), 2600);
+      // Semua notifikasi toast setelah klik dinonaktifkan sesuai permintaan
     }
 
     function escapeHtml(str) {
@@ -884,6 +944,7 @@ ${base64}
 
       if (state.screen === 'account_login') main.innerHTML = renderAccountLoginScreen();
       else if (state.screen === 'home') main.innerHTML = renderHomeScreen();
+      else if (state.screen === 'project_detail') main.innerHTML = renderProjectDetailScreen();
       else if (state.screen === 'project_settings') main.innerHTML = renderProjectSettingsScreen();
       else if (state.screen === 'google_login') main.innerHTML = renderGoogleLoginScreen();
       else if (state.screen === 'connect_camera') main.innerHTML = renderConnectCameraScreen();
@@ -895,55 +956,66 @@ ${base64}
     }
 
     // =========================================================================
-    // SCREEN 0: HALAMAN LOGIN / AKUN LENSALINK PRO (SAAT BARU BUKA APLIKASI)
+    // SCREEN 0: HALAMAN AWAL / SENTUH UNTUK MEMULAI (BERBEDA DARI DASHBOARD)
     // =========================================================================
     function renderAccountLoginScreen() {
+      const isEn = state.lang === 'en';
       return `
-        <div class="px-5 pt-10 pb-8 min-h-screen flex flex-col justify-between">
-          <div class="space-y-6">
-            <div class="flex flex-col items-center text-center space-y-3">
-              <div class="w-20 h-20 rounded-2xl bg-gradient-to-br from-[#FF8C1A] to-[#D94F00] p-2 shadow-lg shadow-[#FF7A00]/25 flex items-center justify-center border border-[#FF9E3D]/30">
-                <img src="${LOGO_SRC}" alt="LensaLink Pro" class="w-full h-full object-contain rounded-xl" />
-              </div>
-              <h1 class="text-2xl font-extrabold tracking-tight">Akun LensaLink Pro</h1>
-              <p class="text-xs text-zinc-400 max-w-[290px] leading-relaxed">
-                Masuk untuk mendaftarkan perangkat &amp; menyimpan pengaturan sesi Anda.
+        <div data-action="back-home" role="button" tabindex="0" aria-label="${isEn ? 'Tap to Start' : 'Sentuh untuk Memulai'}" class="min-h-screen w-full px-6 pt-10 pb-8 flex flex-col justify-between items-center text-center cursor-pointer select-none relative overflow-hidden" style="background-color:#FFFFFF;">
+          <div class="w-full pt-1 flex items-center justify-center gap-2">
+            <span class="h-[2px] w-7 rounded-full" style="background-color:#800000;"></span>
+            <span class="text-[10px] font-bold tracking-[0.22em] uppercase" style="color:#800000;">Live Event Studio</span>
+            <span class="h-[2px] w-7 rounded-full" style="background-color:#800000;"></span>
+          </div>
+
+          <div class="flex flex-col items-center space-y-5 my-auto py-4 w-full max-w-[350px]">
+            <div class="flex items-center justify-center pt-1">
+              <img src="${LOGO_SRC}" alt="LensaLink Pro" class="w-28 h-28 object-contain" />
+            </div>
+
+            <div class="space-y-1.5">
+              <h1 class="text-3xl font-extrabold tracking-tight" style="color:#111318;">LensaLink Pro</h1>
+              <p class="text-[13px] leading-relaxed px-2" style="color:#5B6270;">
+                ${isEn
+                  ? 'Capture directly from your camera and sync event photos automatically to Google Drive.'
+                  : 'Hubungkan kamera Anda dan simpan foto event secara otomatis ke Google Drive.'}
               </p>
             </div>
 
-            <div class="space-y-3">
-              <button data-action="account-google-signin" class="w-full py-3.5 px-4 rounded-2xl card-box hover:border-[#FF7A00] flex items-center justify-center gap-3 text-sm font-bold transition-colors">
-                <svg class="w-5 h-5 shrink-0" viewBox="0 0 24 24">
-                  <path fill="#4285F4" d="M23.745 12.27c0-.79-.07-1.54-.19-2.27h-11.3v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58v3h3.86c2.26-2.09 3.56-5.17 3.56-8.82z"/>
-                  <path fill="#34A853" d="M12.255 24c3.24 0 5.95-1.08 7.93-2.91l-3.86-3c-1.08.72-2.45 1.16-4.07 1.16-3.13 0-5.78-2.11-6.73-4.96h-3.98v3.09C3.515 21.3 7.615 24 12.255 24z"/>
-                  <path fill="#FBBC05" d="M5.525 14.29c-.25-.72-.38-1.49-.38-2.29s.14-1.57.38-2.29V6.62h-3.98a11.86 11.86 0 000 10.76l3.98-3.09z"/>
-                  <path fill="#EA4335" d="M12.255 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C18.205 1.19 15.495 0 12.255 0c-4.64 0-8.74 2.7-10.71 6.62l3.98 3.09c.95-2.85 3.6-4.96 6.73-4.96z"/>
-                </svg>
-                <span>Masuk dengan Google</span>
-              </button>
-
-              <div class="card-box p-4 space-y-3">
-                <input id="accountEmailInput" type="email" value="${escapeHtml(state.appAccount.email)}" placeholder="Atau masukkan email Gmail Anda..." class="w-full px-4 py-3.5 rounded-xl bg-[#0C0C0E] border border-[#2B2B33] focus:border-[#FF7A00] outline-none text-sm text-white placeholder-zinc-500" />
-                <button data-action="account-email-submit" class="w-full py-3.5 rounded-xl bg-[#27272E] hover:bg-[#FF7A00] text-zinc-200 hover:text-white text-sm font-bold transition-colors">
-                  Lanjutkan dengan Email
-                </button>
-              </div>
-
-              <div class="rounded-2xl p-4 bg-[#18120B] border border-[#FF7A00]/40 flex items-start gap-3">
-                <div class="w-6 h-6 rounded-full bg-[#FF7A00] text-black flex items-center justify-center font-extrabold text-xs shrink-0 mt-0.5">i</div>
-                <div class="space-y-1">
-                  <p class="text-xs font-bold text-white">Terpisah dari Akun Google Drive</p>
-                  <p class="text-[11px] text-zinc-400 leading-relaxed">Akun ini khusus untuk identitas perangkat Anda. Anda tetap bebas berganti akun Google Drive kapan saja untuk upload foto event.</p>
+            <div class="grid grid-cols-3 gap-2.5 w-full pt-1">
+              <div class="rounded-2xl py-3.5 px-2 flex flex-col items-center gap-2" style="background-color:#F8F9FC; border:1px solid #E2E5EC;">
+                <div class="w-9 h-9 rounded-xl flex items-center justify-center" style="background-color:#800000; color:#FFFFFF;">
+                  <i data-lucide="usb" class="w-4 h-4"></i>
                 </div>
+                <span class="text-[11px] font-bold" style="color:#111318;">USB OTG</span>
               </div>
+              <div class="rounded-2xl py-3.5 px-2 flex flex-col items-center gap-2" style="background-color:#F8F9FC; border:1px solid #E2E5EC;">
+                <div class="w-9 h-9 rounded-xl flex items-center justify-center" style="background-color:#800000; color:#FFFFFF;">
+                  <i data-lucide="cloud-upload" class="w-4 h-4"></i>
+                </div>
+                <span class="text-[11px] font-bold" style="color:#111318;">Google Drive</span>
+              </div>
+              <div class="rounded-2xl py-3.5 px-2 flex flex-col items-center gap-2" style="background-color:#F8F9FC; border:1px solid #E2E5EC;">
+                <div class="w-9 h-9 rounded-xl flex items-center justify-center" style="background-color:#800000; color:#FFFFFF;">
+                  <i data-lucide="qr-code" class="w-4 h-4"></i>
+                </div>
+                <span class="text-[11px] font-bold" style="color:#111318;">QR Code</span>
+              </div>
+            </div>
+
+
+            <div class="pt-2 w-full flex justify-center">
+              <button type="button" data-action="back-home" class="welcome-tap-btn w-full max-w-[280px] px-8 py-4 rounded-full font-bold text-sm tracking-wide flex items-center justify-center gap-2.5 transition-all" style="background-color:#800000; color:#FFFFFF;">
+                <span>${isEn ? 'Tap to Start' : 'Sentuh untuk Memulai'}</span>
+                <i data-lucide="arrow-right" class="w-4 h-4"></i>
+              </button>
             </div>
           </div>
 
-          <div class="pt-6 text-center space-y-4">
-            <p class="text-xs text-zinc-400">Device ID: <span class="font-mono font-bold text-[#FF7A00]">${escapeHtml(state.deviceId)}</span></p>
-            <button data-action="back-home" class="text-xs font-semibold text-zinc-400 hover:text-white">
-              Lewati untuk sekarang
-            </button>
+          <div class="pt-2">
+            <p class="text-[11px] font-semibold tracking-wider uppercase" style="color:#9CA3AF;">
+              LensaLink Pro v2.3
+            </p>
           </div>
         </div>
       `;
@@ -1025,9 +1097,7 @@ ${base64}
       return `
         <div class="px-4 pt-8 pb-6 space-y-6">
           <div class="flex flex-col items-center text-center space-y-3">
-            <div class="w-28 h-28 rounded-3xl bg-gradient-to-br from-[#FF8C1A] to-[#D94F00] p-2.5 shadow-lg shadow-[#FF7A00]/25 flex items-center justify-center border border-[#FF9E3D]/30">
-              <img src="${LOGO_SRC}" alt="LensaLink Pro" class="w-full h-full object-contain rounded-2xl" />
-            </div>
+            <img src="${LOGO_SRC}" alt="LensaLink Pro" class="w-28 h-28 object-contain" />
             <div>
               <h1 class="text-2xl font-extrabold tracking-tight">
                 <span class="text-[#FF7A00]">LensaLink</span> <span>Pro</span>
@@ -1060,6 +1130,79 @@ ${base64}
     }
 
     // =========================================================================
+    // SCREEN 1B: DETAIL EVENT (SAAT PROJEK DI DAFTAR PROJEK DIKLIK)
+    // =========================================================================
+    function renderProjectDetailScreen() {
+      const proj = getActiveProject();
+      if (!proj) { state.screen = 'home'; return renderHomeScreen(); }
+
+      const photosHtml = proj.photos.length === 0 ? `
+        <div class="card-box py-10 px-5 text-center space-y-2.5">
+          <h2 class="text-base font-extrabold">Belum Ada Foto</h2>
+          <p class="text-xs text-zinc-400 leading-relaxed max-w-[260px] mx-auto">
+            Foto yang dipotret dari kamera akan otomatis tersimpan dan muncul di sini.
+          </p>
+        </div>
+      ` : `
+        <div class="space-y-3">
+          <div class="flex items-center justify-between gap-2 text-xs text-zinc-400">
+            <span class="font-bold uppercase tracking-wider">Foto Tersimpan (${proj.photos.length})</span>
+            <div class="flex items-center gap-2">
+              ${proj.saveToGallery ? `<button data-action="save-all-gallery" class="px-2.5 py-1 rounded-lg bg-[#FF7A00] text-white text-[11px] font-bold">Simpan ke Galeri</button>` : ''}
+              <button data-action="open-all-photos" class="font-bold text-[#FF7A00] hover:underline">Lihat Semua</button>
+            </div>
+          </div>
+          <div class="grid grid-cols-2 gap-2.5">
+            ${proj.photos.map(ph => `
+              <div data-view-photo="${ph.id}" class="card-box overflow-hidden cursor-pointer relative">
+                <img src="${ph.processedUrl}" alt="${escapeHtml(ph.name)}" class="w-full aspect-[3/2] object-cover" />
+                <span class="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded text-[10px] font-bold ${ph.uploadedDrive ? 'bg-emerald-500/90 text-white' : 'bg-black/70 text-zinc-200'}">
+                  ${ph.uploadedDrive ? '✓ Drive' : 'Lokal'}
+                </span>
+                <div class="p-2 flex items-center justify-between gap-1 text-[11px]">
+                  <span class="font-medium truncate">${escapeHtml(ph.name)}</span>
+                  <span class="font-mono text-[10px] text-zinc-400 shrink-0">${ph.sizeKB} KB</span>
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      `;
+
+      return `
+        <div class="px-4 pt-5 pb-6 space-y-4">
+          <!-- Top Bar: Back | Detail Event / PROJEK: name | Aktif -->
+          <div class="flex items-center gap-3">
+            <button data-action="back-home" class="w-10 h-10 rounded-xl sub-box flex items-center justify-center hover:border-[#FF7A00] shrink-0">
+              <i data-lucide="arrow-left" class="w-5 h-5"></i>
+            </button>
+            <div class="min-w-0">
+              <h1 class="text-lg font-extrabold leading-tight truncate">Detail Event</h1>
+              <p class="text-xs text-zinc-400 truncate mt-0.5">
+                <span class="uppercase tracking-wide font-semibold">PROJEK: ${escapeHtml(proj.name)}</span>
+                <span class="mx-1 text-zinc-400">|</span>
+                <span class="font-bold text-[#FF7A00]">Aktif</span>
+              </p>
+            </div>
+          </div>
+
+          <!-- Action Buttons: Pengaturan | Jalankan Projek -> -->
+          <div class="grid grid-cols-3 gap-2.5">
+            <button data-action="back-settings" class="col-span-1 py-3.5 px-3 rounded-xl border border-[#FF7A00]/60 bg-[#FF7A00]/10 text-[#FF8C1A] text-xs font-extrabold hover:bg-[#FF7A00]/20 transition-colors">
+              Pengaturan
+            </button>
+            <button data-action="go-connect" class="col-span-2 py-3.5 px-4 rounded-xl bg-[#FF7A00] hover:bg-[#EA6A00] text-white text-xs font-extrabold inline-flex items-center justify-center gap-2 shadow-md shadow-[#FF7A00]/20 transition-colors">
+              <span>${t('run_project')}</span>
+              <i data-lucide="arrow-right" class="w-4 h-4"></i>
+            </button>
+          </div>
+
+          ${photosHtml}
+        </div>
+      `;
+    }
+
+    // =========================================================================
     // SCREEN 2: PENGATURAN PROJEK (DRIVE | PRESET | KOMPRESI — TANPA WATERMARK)
     // =========================================================================
     function renderProjectSettingsScreen() {
@@ -1081,7 +1224,7 @@ ${base64}
         <div class="px-4 pt-4 pb-6 space-y-4">
           <div class="flex items-center justify-between gap-2">
             <div class="flex items-center gap-3 min-w-0">
-              <button data-action="back-home" class="w-10 h-10 rounded-xl sub-box flex items-center justify-center hover:border-[#FF7A00] shrink-0">
+              <button data-action="back-detail" class="w-10 h-10 rounded-xl sub-box flex items-center justify-center hover:border-[#FF7A00] shrink-0">
                 <i data-lucide="arrow-left" class="w-5 h-5"></i>
               </button>
               <div class="min-w-0">
@@ -1132,9 +1275,12 @@ ${base64}
                 ${connected ? escapeHtml(state.googleAccount.email) : 'Belum ada akun terhubung'}
               </p>
             </div>
-            <button data-action="open-google-login" class="px-4 py-2.5 rounded-xl bg-[#FF7A00] hover:bg-[#EA6A00] text-white text-xs font-bold shrink-0">
-              ${connected ? 'Kelola Akun' : 'Hubungkan Akun'}
-            </button>
+            <div class="flex items-center gap-2 shrink-0">
+              ${connected ? `<button data-action="disconnect-google" class="px-3 py-2.5 rounded-xl bg-red-950/50 border border-red-900/60 text-red-400 text-xs font-bold">Putuskan</button>` : ''}
+              <button data-action="open-google-login" class="px-4 py-2.5 rounded-xl bg-[#FF7A00] hover:bg-[#EA6A00] text-white text-xs font-bold shrink-0">
+                ${connected ? 'Ganti Akun' : 'Hubungkan Akun'}
+              </button>
+            </div>
           </div>
         </div>
 
@@ -1191,8 +1337,8 @@ ${base64}
           </div>
           <div class="sub-box p-3 text-xs text-zinc-400 leading-relaxed">
             ${proj.saveToGallery
-              ? `Aktif untuk projek "${escapeHtml(proj.name)}": Setiap foto yang masuk akan otomatis disimpan ke Galeri HP sekaligus ke Galeri Projek LensaLink Pro.`
-              : `Nonaktif untuk projek "${escapeHtml(proj.name)}": Foto hanya disimpan di ruang internal aplikasi (Galeri Projek LensaLink Pro) agar Galeri HP tidak penuh.`}
+              ? `Aktif untuk projek "${escapeHtml(proj.name)}": Tombol simpan ke Galeri HP diaktifkan di Detail Event. Foto tetap tersimpan di dalam aplikasi saat Anda keluar dan tidak masuk ke Galeri HP sebelum ada perintah simpan.`
+              : `Nonaktif untuk projek "${escapeHtml(proj.name)}": Foto hanya disimpan di ruang internal aplikasi (Detail Event LensaLink Pro) agar Galeri HP tidak penuh.`}
           </div>
         </div>
       `;
@@ -1873,30 +2019,12 @@ ${base64}
             </div>
           </div>
 
-          <div class="card-box p-4 space-y-3.5">
-            <div class="flex items-start justify-between gap-2">
-              <div>
-                <h2 class="text-sm font-bold">${t('contact_title')}</h2>
-                <p class="text-xs text-zinc-400 mt-0.5">${t('contact_sub')}</p>
-              </div>
-              <span class="px-3 py-1 rounded-lg border border-[#FF7A00]/50 bg-[#FF7A00]/10 text-[#FF8C1A] text-xs font-semibold">WhatsApp</span>
-            </div>
-            <button data-action="open-wa-modal" class="w-full py-3 rounded-xl bg-[#FF7A00] hover:bg-[#EA6A00] text-white text-xs font-bold transition-colors">
-              ${t('chat_wa')}
-            </button>
-          </div>
-
           <div class="card-box p-4 space-y-3">
             <div>
               <h2 class="text-sm font-bold">${t('privacy_title')}</h2>
               <p class="text-xs text-zinc-400 mt-0.5">
-                ${state.appAccount.loggedIn ? 'Akun App: ' + escapeHtml(state.appAccount.email) : 'Belum login akun aplikasi.'}
-                ${state.googleAccount.connected ? '<br>Drive: ' + escapeHtml(state.googleAccount.email) : ''}
+                ${state.googleAccount.connected ? 'Google Drive: ' + escapeHtml(state.googleAccount.email) : (state.lang === 'en' ? 'Google Drive not connected yet.' : 'Google Drive belum terhubung.')}
               </p>
-            </div>
-            <div class="grid grid-cols-2 gap-2.5">
-              <button data-action="open-privacy" class="py-2.5 rounded-xl sub-box hover:border-zinc-500 text-xs font-bold">${t('privacy_policy')}</button>
-              <button data-action="open-eula" class="py-2.5 rounded-xl sub-box hover:border-zinc-500 text-xs font-bold">${t('terms_eula')}</button>
             </div>
             <button data-action="open-delete-account" class="w-full py-3 rounded-xl bg-red-950/50 border border-red-900/60 text-red-400 hover:bg-red-950/80 text-xs font-bold transition-colors">
               ${t('delete_account')}
@@ -2188,7 +2316,7 @@ ${base64}
         el.addEventListener('click', (e) => {
           if (e.target.closest('[data-delete-project]')) return;
           state.activeProjectId = el.getAttribute('data-open-project');
-          state.screen = 'project_settings';
+          state.screen = 'project_detail';
           saveState();
           render();
         });
@@ -2315,7 +2443,30 @@ ${base64}
         btn.addEventListener('click', async () => {
           const act = btn.getAttribute('data-action');
           if (act === 'open-new-project') showNewProjectModal();
-          else if (act === 'back-home' || act === 'exit-session') { state.activeTab = 'beranda'; state.screen = 'home'; render(); }
+          else if (act === 'back-home') { state.activeTab = 'beranda'; state.screen = 'home'; render(); }
+          else if (act === 'exit-session') {
+            openModal(`
+              <div class="space-y-4">
+                <h3 class="text-base font-extrabold">Keluar dari Sesi Monitoring?</h3>
+                <p class="text-xs text-zinc-400 leading-relaxed">
+                  Seluruh foto yang sudah masuk akan tetap tersimpan aman di dalam aplikasi projek <strong>${escapeHtml(proj ? proj.name : '')}</strong> dan tidak otomatis masuk ke galeri HP sebelum Anda menekan perintah simpan ke galeri.
+                </p>
+                <div class="grid grid-cols-2 gap-2.5">
+                  <button id="cancelExitSessionBtn" class="py-3 rounded-xl bg-[#24242A] text-zinc-200 text-xs font-bold">Batal</button>
+                  <button id="confirmExitSessionBtn" class="py-3 rounded-xl bg-red-600 text-white text-xs font-bold">Keluar Sesi</button>
+                </div>
+              </div>
+            `);
+            document.getElementById('cancelExitSessionBtn').addEventListener('click', closeModal);
+            document.getElementById('confirmExitSessionBtn').addEventListener('click', () => {
+              closeModal();
+              state.activeTab = 'beranda';
+              state.screen = 'project_detail';
+              saveState();
+              render();
+            });
+          }
+          else if (act === 'back-detail') { state.screen = 'project_detail'; render(); }
           else if (act === 'back-settings') { state.screen = 'project_settings'; render(); }
           else if (act === 'open-drive-settings') { state.screen = 'project_settings'; state.settingsTab = 'drive'; render(); }
           else if (act === 'go-connect') { state.screen = 'connect_camera'; render(); }
@@ -2353,10 +2504,17 @@ ${base64}
             startRealGoogleOAuth('drive');
           }
           else if (act === 'open-google-login') {
-            state.googleLoginStep = 'choose';
-            state.googleLoginDraftEmail = state.googleAccount.email || '';
-            state.screen = 'google_login';
-            render();
+            if (getNativeGoogleAuth()) {
+              await signInWithNativeGoogleAuth('drive');
+              return;
+            }
+            const clientId = (state.googleAccount.oauthClientId || '').trim();
+            if (clientId && window.google && window.google.accounts && window.google.accounts.oauth2) {
+              startRealGoogleOAuth('drive');
+              return;
+            }
+            // Jika di browser tanpa Client ID terpasang, langsung buka halaman login Google resmi
+            window.open('https://accounts.google.com/ServiceLogin?service=wise&continue=https://drive.google.com/', '_blank', 'noopener');
           }
           else if (act === 'close-google-login') { state.screen = 'project_settings'; state.settingsTab = 'drive'; render(); }
           else if (act === 'google-next-consent') {
@@ -2497,38 +2655,13 @@ ${base64}
             document.getElementById('directCameraInput').click();
           }
           else if (act === 'open-all-photos') showAllPhotosModal(proj);
+          else if (act === 'save-all-gallery') {
+            if (!proj || !proj.photos.length) return;
+            proj.photos.forEach((ph, idx) => {
+              setTimeout(() => triggerDownload(ph.processedUrl, ph.name), idx * 250);
+            });
+          }
           else if (act === 'open-tv-preview') showTvPreviewModal(proj);
-          else if (act === 'open-wa-modal') {
-            openModal(`
-              <div class="space-y-4">
-                <h3 class="text-base font-bold">Hubungi Tim LensaLink Pro</h3>
-                <p class="text-xs text-zinc-400 leading-relaxed">Konsultasi koneksi kamera Sony/Canon/Nikon/Fujifilm, pengaturan FTP Lokal, atau integrasi Google Drive melalui WhatsApp.</p>
-                <div class="sub-box p-3 text-xs font-mono text-[#FF7A00]">WhatsApp Support • 08:00 – 21:00 WIB</div>
-                <button id="closeWaBtn" class="w-full py-3 rounded-xl bg-[#FF7A00] text-white text-xs font-bold">Tutup</button>
-              </div>
-            `);
-            document.getElementById('closeWaBtn').addEventListener('click', closeModal);
-          }
-          else if (act === 'open-privacy') {
-            openModal(`
-              <div class="space-y-3">
-                <h3 class="text-base font-bold">Kebijakan Privasi</h3>
-                <p class="text-xs text-zinc-400 leading-relaxed">LensaLink Pro memproses preset warna dan kompresi foto secara lokal di perangkat Anda. Foto hanya diunggah ke folder Google Drive yang Anda tentukan sendiri.</p>
-                <button id="closePrivBtn" class="w-full py-2.5 rounded-xl bg-[#FF7A00] text-white text-xs font-bold">Mengerti</button>
-              </div>
-            `);
-            document.getElementById('closePrivBtn').addEventListener('click', closeModal);
-          }
-          else if (act === 'open-eula') {
-            openModal(`
-              <div class="space-y-3">
-                <h3 class="text-base font-bold">Syarat &amp; Ketentuan (EULA)</h3>
-                <p class="text-xs text-zinc-400 leading-relaxed">Aplikasi LensaLink Pro v2.1 digunakan untuk alur kerja dokumentasi fotografi profesional, tethering USB/FTP, dan distribusi galeri acara secara real-time.</p>
-                <button id="closeEulaBtn" class="w-full py-2.5 rounded-xl bg-[#FF7A00] text-white text-xs font-bold">Tutup</button>
-              </div>
-            `);
-            document.getElementById('closeEulaBtn').addEventListener('click', closeModal);
-          }
           else if (act === 'open-delete-account') {
             openModal(`
               <div class="space-y-4">
@@ -2703,6 +2836,7 @@ ${base64}
     });
 
     initNativePtpListeners();
+    restoreAllProjectPhotos();
     render();
 
     // Mulai di Halaman Login (Akun LensaLink Pro) saat pertama dibuka

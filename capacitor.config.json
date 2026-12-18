@@ -18,7 +18,7 @@
         "https://www.googleapis.com/auth/drive.file"
       ],
       "serverClientId": "ISI_WEB_CLIENT_ID_ANDA.apps.googleusercontent.com",
-      "forceCodeForRefreshToken": true
+      "forceCodeForRefreshToken": false
     }
   }
 }

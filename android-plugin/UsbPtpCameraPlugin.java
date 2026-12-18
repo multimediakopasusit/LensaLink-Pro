@@ -111,6 +111,30 @@ public class UsbPtpCameraPlugin extends Plugin {
     private static volatile String sActiveModelName = "";
     private static volatile UsbPtpCameraPlugin sInstance = null;
 
+    // Diagnostik ringkas realtime agar mudah melihat di mana transfer foto berhenti
+    private static volatile String sDiagMode = "-";
+    private static volatile int sDiagEvents = 0;
+    private static volatile int sDiagPolls = 0;
+    private static volatile String sDiagD215 = "-";
+    private static volatile int sDiagFetchTry = 0;
+    private static volatile int sDiagFetchOk = 0;
+    private static volatile String sDiagLastCode = "-";
+    private static volatile String sDiagLastErr = "-";
+    private static volatile long sDiagLastEmitMs = 0;
+
+    private void emitDiag(boolean force) {
+        long now = System.currentTimeMillis();
+        if (!force && (now - sDiagLastEmitMs) < 900) return;
+        sDiagLastEmitMs = now;
+        try {
+            JSObject d = new JSObject();
+            d.put("text", sDiagMode + " • evt:" + sDiagEvents + " • d215:" + sDiagD215
+                    + " • try:" + sDiagFetchTry + " • ok:" + sDiagFetchOk
+                    + " • rc:" + sDiagLastCode + (sDiagLastErr.equals("-") ? "" : (" • " + sDiagLastErr)));
+            notifyListeners("onCameraDiag", d);
+        } catch (Exception ignored) {}
+    }
+
     public static void forceDisconnectFromAppClose(Context ctx) {
         sKeepAliveLocked = false;
         sActiveModelName = "";
@@ -511,6 +535,8 @@ public class UsbPtpCameraPlugin extends Plugin {
 
             activeConnection = conn;
             activeMtpDevice = mtp;
+            sDiagMode = "MTP";
+            emitDiag(true);
 
             String modelName = device.getProductName();
             MtpDeviceInfo info = mtp.getDeviceInfo();
@@ -624,6 +650,8 @@ public class UsbPtpCameraPlugin extends Plugin {
             sonyEpIn = epIn;
             sonyEpInt = epInt;
             isSonySdioActive.set(true);
+            sDiagMode = "SDIO"; sDiagEvents = 0; sDiagPolls = 0; sDiagD215 = "-"; sDiagFetchTry = 0; sDiagFetchOk = 0; sDiagLastCode = "-"; sDiagLastErr = "-";
+            emitDiag(true);
             isMonitoring.set(true);
 
             String modelName = device.getProductName();
@@ -672,6 +700,9 @@ public class UsbPtpCameraPlugin extends Plugin {
                             bb.getInt(); // txId
                             if (type == PTP_CONTAINER_EVENT && (code == SONY_EVENT_OBJECT_ADDED || code == PTP_EVENT_OBJECT_ADDED)) {
                                 objectReady = true;
+                                sDiagEvents++;
+                                sDiagLastCode = "evt:0x" + Integer.toHexString(code);
+                                emitDiag(true);
                                 if (len >= 16 && n >= 16) {
                                     targetHandle = bb.getInt();
                                 }
@@ -689,6 +720,7 @@ public class UsbPtpCameraPlugin extends Plugin {
                             PtpResult propRes = ptpCommand(conn, epOut, epIn, SONY_OC_SDIO_GET_ALL_EXT_DEVICE_PROP_INFO, new int[]{}, 500);
                             if (propRes.responseCode == PTP_RC_OK) {
                                 consecutiveErrors = 0;
+                                sDiagPolls++; emitDiag(false);
                                 if (isSonyObjectInMemoryReady(propRes.data)) {
                                     objectReady = true;
                                     targetHandle = SONY_OBJ_HANDLE_RAM;
@@ -732,6 +764,7 @@ public class UsbPtpCameraPlugin extends Plugin {
                         && (data[i + 2] & 0xFF) == 0x04
                         && (data[i + 3] & 0xFF) == 0x00) {
                     int currentVal = (data[i + 8] & 0xFF) | ((data[i + 9] & 0xFF) << 8);
+                    sDiagD215 = "0x" + Integer.toHexString(currentVal);
                     return (currentVal & 0x8000) != 0;
                 }
             }
@@ -742,9 +775,11 @@ public class UsbPtpCameraPlugin extends Plugin {
     private void fetchSonyObject(UsbDeviceConnection conn, UsbEndpoint epOut, UsbEndpoint epIn, int handle) {
         synchronized (conn) {
             try {
+                sDiagFetchTry++; emitDiag(true);
                 String filename = null;
                 boolean isJpegFormat = false;
                 PtpResult infoRes = ptpCommand(conn, epOut, epIn, PTP_OC_GET_OBJECT_INFO, new int[]{handle}, 1200);
+                sDiagLastCode = "i:0x" + Integer.toHexString(infoRes.responseCode);
                 if (infoRes.responseCode == PTP_RC_OK && infoRes.data != null && infoRes.data.length >= 6) {
                     int objFormat = (infoRes.data[4] & 0xFF) | ((infoRes.data[5] & 0xFF) << 8);
                     if (objFormat == 0x3801) isJpegFormat = true; // EXIF/JPEG
@@ -763,19 +798,24 @@ public class UsbPtpCameraPlugin extends Plugin {
                 }
 
                 PtpResult objRes = ptpCommand(conn, epOut, epIn, PTP_OC_GET_OBJECT, new int[]{handle}, 8000);
+                sDiagLastCode = "o:0x" + Integer.toHexString(objRes.responseCode) + "/" + (objRes.data != null ? objRes.data.length : 0);
                 if (objRes.responseCode != PTP_RC_OK || objRes.data == null || objRes.data.length < 4) {
+                    emitDiag(true);
                     return;
                 }
                 // Verifikasi header JPEG (FF D8) supaya foto non-JPEG tidak merusak preview
                 if ((objRes.data[0] & 0xFF) != 0xFF || (objRes.data[1] & 0xFF) != 0xD8) {
+                    sDiagLastErr = "nonJPEG"; emitDiag(true);
                     return;
                 }
                 if (!(lower.endsWith(".jpg") || lower.endsWith(".jpeg"))) {
                     filename = filename + ".jpg";
                 }
 
+                sDiagFetchOk++; sDiagLastErr = "-"; emitDiag(true);
                 emitPhotoSafely(filename, objRes.data);
             } catch (Exception e) {
+                sDiagLastErr = e.getMessage() != null ? e.getMessage() : "err"; emitDiag(true);
                 Log.e(TAG, "Gagal menarik foto dari Sony SDIO PC Remote", e);
             }
         }

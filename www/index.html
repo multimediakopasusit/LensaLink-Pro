@@ -1987,7 +1987,7 @@ ${base64}
                   ${camConnected
                     ? (state.camera.ftpRunning
                         ? `Terhubung ke FTP ${escapeHtml(state.camera.ftpIp)}:${escapeHtml(state.camera.ftpPort)} (${escapeHtml(state.camera.ftpUser)})`
-                        : `Terhubung ke ${escapeHtml(state.camera.model)} (PC Remote / USB PTP Siap)`)
+                        : `Terhubung ke ${escapeHtml(state.camera.model)} (PC Remote / USB PTP Siap)<span id="camDiagLine" class="block font-mono text-[10px] mt-1" style="color:#800000;">${escapeHtml(state.camera.diagText || '')}</span>`)
                     : 'Sambungkan kamera Sony / Canon / Nikon / Fujifilm melalui USB OTG atau FTP.'}
                 </p>
               </div>
@@ -3586,6 +3586,13 @@ ${base64}
         }, 1800);
       }
       const processedPtpIds = window.__lensalinkProcessedPtpIds || (window.__lensalinkProcessedPtpIds = new Set());
+      ptp.addListener('onCameraDiag', (d) => {
+        if (d && d.text) {
+          state.camera.diagText = String(d.text);
+          const el = document.getElementById('camDiagLine');
+          if (el) el.textContent = state.camera.diagText;
+        }
+      });
       ptp.addListener('onPhotoReceived', (payload) => {
         const pid = payload && payload.ptpId ? String(payload.ptpId) : '';
         if (pid) {

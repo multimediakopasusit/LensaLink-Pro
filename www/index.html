@@ -735,16 +735,16 @@
       const gAuth = getNativeGoogleAuth();
       if (!gAuth) return false;
       try {
-        // Jangan panggil initialize() tanpa clientId karena bisa menimpa serverClientId dari capacitor.config.json
-        const customCid = (state.googleAccount.oauthClientId || '').trim();
-        if (customCid && typeof gAuth.initialize === 'function') {
-          try {
-            await gAuth.initialize({
-              clientId: customCid,
-              scopes: ['profile', 'email', 'https://www.googleapis.com/auth/drive.file'],
-              grantOfflineAccess: true
-            });
-          } catch (e) {}
+        // WAJIB panggil initialize() sebelum signIn() di capacitor-google-auth 3.4.0-rc.4
+        // agar googleSignInClient tidak null (mencegah crash / berhenti paksa)
+        if (typeof gAuth.initialize === 'function') {
+          const initOpts = {
+            scopes: ['profile', 'email', 'https://www.googleapis.com/auth/drive.file'],
+            grantOfflineAccess: false
+          };
+          const customCid = (state.googleAccount.oauthClientId || '').trim();
+          if (customCid) initOpts.clientId = customCid;
+          await gAuth.initialize(initOpts);
         }
 
         const user = await gAuth.signIn();
@@ -2914,6 +2914,21 @@ ${base64}
       await handleIncomingPhotoFiles(Array.from(e.target.files || []));
       e.target.value = '';
     });
+
+    (function preInitNativeGoogleAuth() {
+      const gAuth = getNativeGoogleAuth();
+      if (gAuth && typeof gAuth.initialize === 'function') {
+        try {
+          const opts = {
+            scopes: ['profile', 'email', 'https://www.googleapis.com/auth/drive.file'],
+            grantOfflineAccess: false
+          };
+          const customCid = (state.googleAccount.oauthClientId || '').trim();
+          if (customCid) opts.clientId = customCid;
+          gAuth.initialize(opts);
+        } catch (e) {}
+      }
+    })();
 
     initNativePtpListeners();
     restoreAllProjectPhotos();

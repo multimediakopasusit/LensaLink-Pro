@@ -469,7 +469,9 @@
       customPresets: [],
       projects: [],
       activeProjectId: null,
-      compareHoldOriginal: false
+      compareHoldOriginal: false,
+      photoFullscreenShowQr: true,
+      fullscreenPhotoId: null
     };
 
     let state = loadState();
@@ -490,8 +492,23 @@
           if (!Array.isArray(merged.projects)) merged.projects = [];
           if (!merged.activeProjectId && merged.projects.length > 0) merged.activeProjectId = merged.projects[0].id;
           if (!['drive', 'preset', 'kompresi'].includes(merged.settingsTab)) merged.settingsTab = 'drive';
-          merged.screen = 'account_login';
-          merged.activeTab = 'beranda';
+          const validScreens = ['account_login', 'home', 'project_detail', 'project_settings', 'connect_camera', 'live_session', 'lainnya'];
+          let restoredNav = null;
+          try {
+            const sNav = sessionStorage.getItem('lensalink_last_nav_v1');
+            if (sNav) restoredNav = JSON.parse(sNav);
+          } catch (e) {}
+          if (restoredNav && validScreens.includes(restoredNav.screen)) {
+            merged.screen = restoredNav.screen;
+            if (restoredNav.activeTab) merged.activeTab = restoredNav.activeTab;
+            if (['drive', 'preset', 'kompresi'].includes(restoredNav.settingsTab)) merged.settingsTab = restoredNav.settingsTab;
+            if (restoredNav.activeProjectId && merged.projects.some(p => p.id === restoredNav.activeProjectId)) {
+              merged.activeProjectId = restoredNav.activeProjectId;
+            }
+          } else {
+            merged.screen = 'account_login';
+            merged.activeTab = 'beranda';
+          }
           return merged;
         }
       } catch (e) {}
@@ -876,9 +893,32 @@
       }
     }
 
-    async function createRealDriveFolder(proj, token) {
+    async function ensureFolderPublicPermission(folderId, token) {
+      if (!folderId || !token) return;
       try {
-        const folderName = proj.driveFolderName || ('LensaLink - ' + proj.name);
+        await fetch(`https://www.googleapis.com/drive/v3/files/${folderId}/permissions`, {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer ' + token,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ role: 'reader', type: 'anyone' })
+        });
+      } catch (e) {}
+    }
+
+    async function createRealDriveFolder(proj, token, customName) {
+      const folderName = (customName || (proj && proj.driveFolderName) || (proj ? proj.name : 'LensaLink Pro')).trim();
+      if (!token) {
+        if (proj) {
+          proj.driveFolderName = folderName;
+          if (!proj.driveFolderUrl) {
+            proj.driveFolderUrl = 'https://drive.google.com/drive/folders/lensalink-' + (proj.id || String(Date.now())).slice(-6);
+          }
+        }
+        return null;
+      }
+      try {
         const res = await fetch('https://www.googleapis.com/drive/v3/files', {
           method: 'POST',
           headers: {
@@ -892,20 +932,64 @@
         });
         const data = await res.json();
         if (data && data.id) {
-          proj.driveFolderName = folderName;
-          proj.driveFolderId = data.id;
-          proj.driveFolderUrl = 'https://drive.google.com/drive/folders/' + data.id;
-          // Set anyone-with-link reader so Guest QR works immediately
-          await fetch(`https://www.googleapis.com/drive/v3/files/${data.id}/permissions`, {
-            method: 'POST',
-            headers: {
-              Authorization: 'Bearer ' + token,
-              'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({ role: 'reader', type: 'anyone' })
-          }).catch(() => {});
+          await ensureFolderPublicPermission(data.id, token);
+          const url = 'https://drive.google.com/drive/folders/' + data.id;
+          if (proj) {
+            proj.driveFolderName = folderName;
+            proj.driveFolderId = data.id;
+            proj.driveFolderUrl = url;
+          }
+          if (!Array.isArray(state.driveFoldersCache)) state.driveFoldersCache = [];
+          state.driveFoldersCache = [
+            { id: data.id, name: folderName, webViewLink: url },
+            ...state.driveFoldersCache.filter(x => x.id !== data.id)
+          ];
+          return { id: data.id, name: folderName, webViewLink: url };
         }
       } catch (e) {}
+      return null;
+    }
+
+    async function listRealDriveFolders(token) {
+      if (!token) return Array.isArray(state.driveFoldersCache) ? state.driveFoldersCache : [];
+      try {
+        const q = encodeURIComponent("mimeType='application/vnd.google-apps.folder' and trashed=false");
+        const fields = encodeURIComponent('files(id,name,webViewLink)');
+        const res = await fetch(`https://www.googleapis.com/drive/v3/files?q=${q}&fields=${fields}&orderBy=modifiedTime%20desc&pageSize=50`, {
+          headers: { Authorization: 'Bearer ' + token }
+        });
+        if (!res.ok) return Array.isArray(state.driveFoldersCache) ? state.driveFoldersCache : [];
+        const data = await res.json();
+        const files = Array.isArray(data && data.files) ? data.files : [];
+        state.driveFoldersCache = files.map(f => ({
+          id: f.id,
+          name: f.name,
+          webViewLink: f.webViewLink || ('https://drive.google.com/drive/folders/' + f.id)
+        }));
+        saveState();
+        return state.driveFoldersCache;
+      } catch (e) {
+        return Array.isArray(state.driveFoldersCache) ? state.driveFoldersCache : [];
+      }
+    }
+
+    async function ensureProjectDriveFolderAuto(proj) {
+      if (!proj || !state.googleAccount.connected) return;
+      if (proj.driveFolderUrl && proj.driveFolderName) return;
+      if (window.__lensalinkAutoFolderBusy === proj.id) return;
+      window.__lensalinkAutoFolderBusy = proj.id;
+      try {
+        const token = (state.googleAccount.accessToken || '').trim();
+        await createRealDriveFolder(proj, token, proj.driveFolderName || proj.name);
+        if (!proj.driveFolderUrl) {
+          proj.driveFolderName = proj.driveFolderName || proj.name;
+          proj.driveFolderUrl = 'https://drive.google.com/drive/folders/' + (proj.driveFolderId || ('lensalink-' + proj.id.slice(-6)));
+        }
+        saveState();
+        render();
+      } finally {
+        if (window.__lensalinkAutoFolderBusy === proj.id) window.__lensalinkAutoFolderBusy = null;
+      }
     }
 
     async function uploadPhotoToRealDrive(photoDataUrl, filename, proj) {
@@ -967,14 +1051,30 @@ ${base64}
     // =========================================================================
     // RENDER ROUTER
     // =========================================================================
+    function saveNavSnapshot() {
+      try {
+        const snap = JSON.stringify({
+          screen: state.screen,
+          activeTab: state.activeTab,
+          settingsTab: state.settingsTab,
+          activeProjectId: state.activeProjectId
+        });
+        sessionStorage.setItem('lensalink_last_nav_v1', snap);
+        if (state.screen !== 'account_login') {
+          localStorage.setItem('lensalink_last_nav_v1', snap);
+        }
+      } catch (e) {}
+    }
+
     function render() {
+      saveNavSnapshot();
       applyTheme();
       const main = document.getElementById('mainContent');
       const bottomNav = document.getElementById('bottomNav');
       if (!main) return;
 
       // Hide bottom nav on Google Login & Sesi Monitoring so layout matches screenshots cleanly
-      const hideNav = (state.screen === 'live_session' || state.screen === 'google_login' || state.screen === 'account_login');
+      const hideNav = (state.screen === 'live_session' || state.screen === 'google_login' || state.screen === 'account_login' || state.screen === 'qr_fullscreen' || state.screen === 'photo_fullscreen');
       if (bottomNav) bottomNav.classList.toggle('hidden', hideNav);
       main.classList.toggle('pb-24', !hideNav);
       main.classList.toggle('pb-6', hideNav);
@@ -993,6 +1093,8 @@ ${base64}
       else if (state.screen === 'google_login') main.innerHTML = renderGoogleLoginScreen();
       else if (state.screen === 'connect_camera') main.innerHTML = renderConnectCameraScreen();
       else if (state.screen === 'live_session') main.innerHTML = renderLiveSessionScreen();
+      else if (state.screen === 'qr_fullscreen') main.innerHTML = renderQrFullscreenScreen();
+      else if (state.screen === 'photo_fullscreen') main.innerHTML = renderPhotoFullscreenScreen();
       else if (state.screen === 'lainnya') main.innerHTML = renderLainnyaScreen();
 
       if (window.lucide) lucide.createIcons();
@@ -1704,18 +1806,15 @@ ${base64}
                   ${camConnected ? escapeHtml(state.camera.model) : 'Kamera belum terhubung'}
                 </p>
                 <p class="text-xs text-zinc-400">
-                  ${camConnected ? 'Koneksi dikunci: tetap terhubung saat keluar aplikasi. Foto juga tersimpan di SD card kamera (PC+Camera).' : 'Mencari kamera USB PTP (Sony / Canon / Nikon / Fujifilm)...'}
+                  ${camConnected ? 'Tetap terhubung saat pindah aplikasi atau layar mati, dan otomatis terputus saat aplikasi ditutup. Foto juga tersimpan di SD card kamera.' : 'Mencari kamera USB PTP (Sony / Canon / Nikon / Fujifilm)...'}
                 </p>
-                <div class="pt-2 space-y-2">
-                  <button data-action="scan-usb" class="w-full py-2.5 rounded-xl border border-[#FF7A00]/60 bg-[#FF7A00]/10 text-[#FF8C1A] text-xs font-bold hover:bg-[#FF7A00]/20">
-                    ${camConnected ? 'Sinkron Ulang Kamera USB OTG' : 'Scan &amp; Hubungkan Kamera USB OTG'}
-                  </button>
-                  ${camConnected ? `
-                    <button data-action="disconnect-usb" class="w-full py-2 rounded-xl bg-red-950/10 border border-red-500/40 text-red-600 text-xs font-bold">
+                ${camConnected ? `
+                  <div class="pt-2">
+                    <button data-action="disconnect-usb" class="w-full py-2.5 rounded-xl bg-red-950/10 border border-red-500/40 text-red-600 text-xs font-bold">
                       Putuskan &amp; Lepas Kunci
                     </button>
-                  ` : ''}
-                </div>
+                  </div>
+                ` : ''}
               </div>
             ` : `
               <!-- FTP LOKAL DENGAN PILIHAN IP WI-FI / DATA SELULER + EDIT USER & PASSWORD -->
@@ -1816,10 +1915,12 @@ ${base64}
       if (!proj) { state.screen = 'home'; return renderHomeScreen(); }
 
       const camConnected = state.camera.connected;
-      const driveConnected = state.googleAccount.connected && proj.driveAutoUpload && proj.driveFolderName;
+      const driveReady = state.googleAccount.connected && Boolean(proj.driveFolderUrl);
+      const driveActive = driveReady && proj.driveAutoUpload;
       const latestPhoto = proj.photos.length > 0 ? proj.photos[0] : null;
       const uploadedCount = proj.photos.filter(p => p.uploadedDrive).length;
       const col = state.monitorCollapse;
+      const tvUrl = `http://${state.camera.ftpIp || '192.168.4.166'}:8080`;
 
       return `
         <div class="px-4 pt-4 pb-6 space-y-3.5">
@@ -1833,10 +1934,10 @@ ${base64}
               <h1 class="text-xl font-extrabold truncate mt-0.5">${escapeHtml(proj.name)}</h1>
             </div>
             <div class="flex items-center gap-2 shrink-0">
-              <button data-action="back-settings" class="px-3.5 py-2 rounded-xl border border-[#FF7A00]/55 bg-[#2A1908] text-[#FF8C1A] text-xs font-bold hover:bg-[#3A220B]">
+              <button data-action="back-settings" class="px-3.5 py-2 rounded-xl border border-[#FF7A00]/55 bg-[#FF7A00]/10 text-[#FF8C1A] text-xs font-bold">
                 Pengaturan
               </button>
-              <button data-action="exit-session" class="px-3.5 py-2 rounded-xl border border-red-900/70 bg-red-950/50 text-red-400 text-xs font-bold hover:bg-red-950/80">
+              <button data-action="exit-session" class="px-3.5 py-2 rounded-xl border border-red-900/60 bg-red-950/10 text-red-600 text-xs font-bold">
                 Keluar Sesi
               </button>
             </div>
@@ -1847,14 +1948,14 @@ ${base64}
             <div class="flex items-center justify-between gap-2">
               <div class="flex items-center gap-1.5 text-xs font-bold tracking-wide min-w-0">
                 <span class="text-zinc-400 uppercase">KAMERA</span>
-                <span class="text-zinc-600">|</span>
-                <span class="${camConnected ? 'text-emerald-400' : 'text-zinc-400'} truncate">
-                  ${camConnected ? escapeHtml(state.camera.model) : 'Kamera Belum Terhubung'}
+                <span class="text-zinc-400">|</span>
+                <span class="${camConnected ? 'text-zinc-900' : 'text-zinc-400'} truncate">
+                  ${camConnected ? escapeHtml(state.camera.model) : 'Belum Terhubung'}
                 </span>
               </div>
               <div class="flex items-center gap-2.5 shrink-0">
-                <span class="w-2.5 h-2.5 rounded-full ${camConnected ? 'bg-emerald-400' : 'border border-zinc-400'}"></span>
-                <button data-collapse="camera" class="text-zinc-300 hover:text-white p-0.5" aria-label="Toggle Kamera">
+                <span class="w-2.5 h-2.5 rounded-full ${camConnected ? 'bg-[#FF7A00]' : 'border border-zinc-400'}"></span>
+                <button data-collapse="camera" class="text-zinc-500 p-0.5" aria-label="Toggle Kamera">
                   <i data-lucide="${col.camera ? 'plus' : 'minus'}" class="w-4 h-4"></i>
                 </button>
               </div>
@@ -1862,30 +1963,46 @@ ${base64}
 
             ${col.camera ? '' : `
               <div class="sub-box p-3.5 space-y-1">
-                <p class="text-xs font-bold ${camConnected ? 'text-emerald-400' : 'text-zinc-200'}">
-                  ${camConnected ? 'Kamera terhubung & siap menerima foto' : 'Menunggu sambungan kamera'}
+                <p class="text-xs font-bold ${camConnected ? 'text-zinc-900' : 'text-zinc-500'}">
+                  ${camConnected ? 'Siap menerima foto dari kamera' : 'Menunggu sambungan kamera'}
                 </p>
-                <p class="text-[11px] text-zinc-400">
+                <p class="text-[11px] text-zinc-500 leading-relaxed">
                   ${camConnected
                     ? (state.camera.ftpRunning
-                        ? `FTP Aktif di ${escapeHtml(state.camera.ftpIp)}:${escapeHtml(state.camera.ftpPort)} (${escapeHtml(state.camera.ftpUser)})`
-                        : 'Mode USB PTP Tether aktif. Foto yang dijepret akan masuk otomatis.')
-                    : 'Mencari kamera USB PTP (Sony / Canon / Nikon / Fujifilm)...'}
+                        ? `Terhubung ke FTP ${escapeHtml(state.camera.ftpIp)}:${escapeHtml(state.camera.ftpPort)} (${escapeHtml(state.camera.ftpUser)})`
+                        : `Terhubung ke ${escapeHtml(state.camera.model)} (PC Remote / USB PTP Siap)`)
+                    : 'Sambungkan kamera Sony / Canon / Nikon / Fujifilm melalui USB OTG atau FTP.'}
                 </p>
               </div>
 
               <div class="flex items-center gap-2">
-                <button data-action="go-connect" class="flex-1 py-2.5 px-3 rounded-xl bg-[#FF7A00] hover:bg-[#EA6A00] text-white text-xs font-bold transition-colors">
-                  Sambungkan Kamera
-                </button>
-                <button data-action="import-session-photos" class="py-2.5 px-3 rounded-xl sub-box hover:border-zinc-500 text-xs font-bold inline-flex items-center gap-1.5 shrink-0">
-                  <i data-lucide="image-plus" class="w-3.5 h-3.5"></i>
-                  <span>Import</span>
-                </button>
-                <button data-action="direct-capture" class="py-2.5 px-3 rounded-xl border border-[#FF7A00]/60 bg-[#2A1908] text-[#FF8C1A] hover:bg-[#3A220B] text-xs font-bold inline-flex items-center gap-1 shrink-0">
-                  <i data-lucide="camera" class="w-3.5 h-3.5"></i>
-                  <span>Kamera</span>
-                </button>
+                ${camConnected ? `
+                  <button data-action="direct-capture" class="flex-1 py-2.5 px-3 rounded-xl bg-[#FF7A00] hover:bg-[#EA6A00] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors">
+                    <i data-lucide="camera" class="w-4 h-4"></i>
+                    <span>Shutter</span>
+                  </button>
+                  <button data-action="import-session-photos" class="py-2.5 px-3.5 rounded-xl sub-box text-xs font-bold inline-flex items-center gap-1.5 shrink-0">
+                    <i data-lucide="image-plus" class="w-3.5 h-3.5"></i>
+                    <span>Import</span>
+                  </button>
+                  <button data-action="go-connect" class="py-2.5 px-3 rounded-xl border border-[#FF7A00]/60 bg-[#FF7A00]/10 text-[#FF8C1A] text-xs font-bold inline-flex items-center gap-1 shrink-0">
+                    <i data-lucide="usb" class="w-3.5 h-3.5"></i>
+                    <span>USB</span>
+                  </button>
+                ` : `
+                  <button data-action="go-connect" class="flex-1 py-2.5 px-3 rounded-xl bg-[#FF7A00] hover:bg-[#EA6A00] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors">
+                    <i data-lucide="usb" class="w-4 h-4"></i>
+                    <span>Sambungkan Kamera</span>
+                  </button>
+                  <button data-action="import-session-photos" class="py-2.5 px-3.5 rounded-xl sub-box text-xs font-bold inline-flex items-center gap-1.5 shrink-0">
+                    <i data-lucide="image-plus" class="w-3.5 h-3.5"></i>
+                    <span>Import</span>
+                  </button>
+                  <button data-action="direct-capture" class="py-2.5 px-3 rounded-xl border border-[#FF7A00]/60 bg-[#FF7A00]/10 text-[#FF8C1A] text-xs font-bold inline-flex items-center gap-1 shrink-0">
+                    <i data-lucide="camera" class="w-3.5 h-3.5"></i>
+                    <span>Shutter</span>
+                  </button>
+                `}
               </div>
             `}
           </div>
@@ -1895,35 +2012,41 @@ ${base64}
             <div class="flex items-center justify-between gap-2">
               <div class="flex items-center gap-1.5 text-xs font-bold tracking-wide min-w-0">
                 <span class="text-zinc-400 uppercase">GOOGLE DRIVE &amp; QR CODE</span>
-                <span class="text-zinc-600">|</span>
-                <span class="${driveConnected ? 'text-emerald-400' : 'text-zinc-400'} truncate">
-                  ${driveConnected ? 'Terhubung' : 'Belum Terhubung'}
+                <span class="text-zinc-400">|</span>
+                <span class="${driveReady ? 'text-zinc-900' : 'text-zinc-400'} truncate">
+                  ${driveReady ? escapeHtml(proj.driveFolderName || proj.name) : 'Belum Terhubung'}
                 </span>
               </div>
               <div class="flex items-center gap-2.5 shrink-0">
-                <span class="w-2.5 h-2.5 rounded-full ${driveConnected ? 'bg-emerald-400' : 'border border-zinc-400'}"></span>
-                <button data-collapse="drive" class="text-zinc-300 hover:text-white p-0.5" aria-label="Toggle Drive">
+                <span class="w-2.5 h-2.5 rounded-full ${driveActive ? 'bg-[#FF7A00]' : 'border border-zinc-400'}"></span>
+                <button data-collapse="drive" class="text-zinc-500 p-0.5" aria-label="Toggle Drive">
                   <i data-lucide="${col.drive ? 'plus' : 'minus'}" class="w-4 h-4"></i>
                 </button>
               </div>
             </div>
 
-            ${col.drive ? '' : (driveConnected ? `
-              <div class="sub-box p-3 flex items-center gap-3">
-                <div id="monitorQrBox" class="w-24 h-24 rounded-lg bg-white flex items-center justify-center shrink-0"></div>
-                <div class="min-w-0 flex-1 space-y-1.5">
-                  <p class="text-xs font-bold text-emerald-400 truncate">${escapeHtml(proj.driveFolderName)}</p>
-                  <p class="text-[11px] text-zinc-400 truncate">${escapeHtml(state.googleAccount.email)}</p>
-                  <button data-action="download-qr" class="px-3 py-1.5 rounded-lg bg-[#FF7A00]/15 border border-[#FF7A00]/50 text-[#FF8C1A] text-[11px] font-bold">
-                    Download QR Tamu
-                  </button>
+            ${col.drive ? '' : `
+              <div class="sub-box px-3.5 py-3 flex items-center justify-between gap-3">
+                <span class="text-xs font-bold">Upload Otomatis ke Drive</span>
+                <button data-toggle="driveAutoUpload" class="toggle-track ${proj.driveAutoUpload ? 'on' : ''}" aria-label="Toggle Upload Otomatis ke Drive">
+                  <span class="toggle-thumb"></span>
+                </button>
+              </div>
+
+              ${driveReady ? `
+                <div class="sub-box p-5 flex items-center justify-center">
+                  <div id="monitorQrBox" class="w-44 h-44 rounded-2xl bg-white p-2 shadow-sm border border-[#E2E5EC] flex items-center justify-center"></div>
                 </div>
-              </div>
-            ` : `
-              <div data-action="open-drive-settings" class="sub-box p-3.5 text-center cursor-pointer hover:border-[#FF7A00]/50 transition-colors">
-                <p class="text-xs text-zinc-400">Google Drive tidak aktif. Foto akan disimpan di galeri lokal.</p>
-              </div>
-            `)}
+                <button data-action="open-qr-fullscreen" class="w-full py-3 rounded-xl bg-[#FF7A00] hover:bg-[#EA6A00] text-white text-xs font-bold transition-colors">
+                  Perbesar Barcode (Layar Penuh)
+                </button>
+              ` : `
+                <div data-action="open-drive-settings" class="sub-box p-4 text-center cursor-pointer space-y-1">
+                  <p class="text-xs font-bold">Google Drive belum terhubung</p>
+                  <p class="text-[11px] text-zinc-500">Ketuk di sini untuk menghubungkan akun Google Drive &amp; menampilkan QR Code.</p>
+                </div>
+              `}
+            `}
           </div>
 
           <!-- CARD 3: HASIL FOTO TERAKHIR -->
@@ -1931,29 +2054,25 @@ ${base64}
             <div class="flex items-center justify-between gap-2">
               <div class="flex items-center gap-1.5 text-xs font-bold tracking-wide">
                 <span class="text-zinc-400 uppercase">HASIL FOTO TERAKHIR</span>
-                <span class="text-zinc-600">|</span>
+                <span class="text-zinc-400">|</span>
                 <span class="text-[#FF7A00]">Monitoring</span>
               </div>
-              <button data-collapse="latest" class="text-zinc-300 hover:text-white p-0.5" aria-label="Toggle Hasil Foto Terakhir">
+              <button data-collapse="latest" class="text-zinc-500 p-0.5" aria-label="Toggle Hasil Foto Terakhir">
                 <i data-lucide="${col.latest ? 'plus' : 'minus'}" class="w-4 h-4"></i>
               </button>
             </div>
 
             ${col.latest ? '' : (latestPhoto ? `
-              <div data-view-photo="${latestPhoto.id}" class="relative rounded-xl overflow-hidden bg-black border border-zinc-800 cursor-pointer">
-                <img src="${latestPhoto.processedUrl}" alt="${escapeHtml(latestPhoto.name)}" class="w-full aspect-[3/2] object-cover" />
-                <div class="absolute top-2 right-2 px-2 py-0.5 rounded-md text-[10px] font-bold ${latestPhoto.uploadedDrive ? 'bg-emerald-500/90 text-white' : 'bg-black/75 text-zinc-200'}">
-                  ${latestPhoto.uploadedDrive ? '✓ Drive' : 'Lokal'}
-                </div>
-                <div class="absolute bottom-0 inset-x-0 bg-gradient-to-t from-black/85 to-transparent p-3 flex items-center justify-between text-xs">
-                  <span class="font-bold text-white truncate">${escapeHtml(latestPhoto.name)}</span>
-                  <span class="font-mono text-[11px] text-[#FF8C1A] shrink-0">${latestPhoto.sizeKB} KB</span>
-                </div>
+              <div data-view-photo="${latestPhoto.id}" class="rounded-xl overflow-hidden bg-black border border-[#E2E5EC] cursor-pointer">
+                <img src="${latestPhoto.processedUrl}" alt="${escapeHtml(latestPhoto.name)}" class="w-full aspect-[4/3] object-cover" />
               </div>
+              <button data-action="open-photo-fullscreen" class="w-full py-3 rounded-xl bg-[#FF7A00] hover:bg-[#EA6A00] text-white text-xs font-bold transition-colors">
+                Buka Layar Penuh
+              </button>
             ` : `
               <div class="sub-box py-9 px-4 text-center space-y-1.5">
-                <p class="text-sm font-bold text-zinc-300">Belum Ada Foto</p>
-                <p class="text-xs text-zinc-500">Foto dari kamera akan otomatis tampil di sini</p>
+                <p class="text-sm font-bold text-zinc-500">Belum Ada Foto</p>
+                <p class="text-xs text-zinc-400">Foto dari kamera akan otomatis tampil di sini</p>
               </div>
             `)}
           </div>
@@ -1961,39 +2080,45 @@ ${base64}
           <!-- CARD 4: LAYAR TV -->
           <div class="card-box p-3.5 space-y-3">
             <div class="flex items-center justify-between gap-2">
-              <div class="flex items-center gap-1.5 text-xs font-bold tracking-wide">
-                <span class="text-zinc-400 uppercase">LAYAR TV</span>
-                <span class="text-zinc-600">|</span>
-                <span class="${proj.tvDisplayEnabled ? 'text-emerald-400' : 'text-zinc-400'}">${proj.tvDisplayEnabled ? 'Aktif' : 'Nonaktif'}</span>
+              <div class="flex items-center gap-1.5 text-xs font-bold tracking-wide min-w-0">
+                <span class="text-zinc-400 uppercase shrink-0">LAYAR TV</span>
+                <span class="text-zinc-400">|</span>
+                <span class="${proj.tvDisplayEnabled ? 'text-[#FF7A00]' : 'text-zinc-400'} truncate">${proj.tvDisplayEnabled ? escapeHtml(tvUrl) : 'Nonaktif'}</span>
               </div>
               <div class="flex items-center gap-2.5 shrink-0">
-                <span class="w-2.5 h-2.5 rounded-full ${proj.tvDisplayEnabled ? 'bg-emerald-400' : 'border border-zinc-400'}"></span>
-                <button data-collapse="tv" class="text-zinc-300 hover:text-white p-0.5" aria-label="Toggle Layar TV">
+                <span class="w-2.5 h-2.5 rounded-full ${proj.tvDisplayEnabled ? 'bg-[#FF7A00]' : 'border border-zinc-400'}"></span>
+                <button data-collapse="tv" class="text-zinc-500 p-0.5" aria-label="Toggle Layar TV">
                   <i data-lucide="${col.tv ? 'plus' : 'minus'}" class="w-4 h-4"></i>
                 </button>
               </div>
             </div>
 
             ${col.tv ? '' : `
-              <div class="sub-box p-3.5 space-y-3">
-                <div class="flex items-center justify-between gap-3">
-                  <div>
-                    <p class="text-sm font-bold">Tampilkan Foto Terakhir di TV</p>
-                    <p class="text-xs text-zinc-400 mt-1 leading-relaxed">Pastikan TV / Laptop dan HP terhubung dengan jaringan Wi-Fi yang sama</p>
-                  </div>
-                  <button data-toggle="tvDisplayEnabled" class="toggle-track ${proj.tvDisplayEnabled ? 'on' : ''}" aria-label="Toggle Layar TV">
-                    <span class="toggle-thumb"></span>
-                  </button>
+              <div class="sub-box p-3.5 flex items-center justify-between gap-3">
+                <div>
+                  <p class="text-sm font-bold">Tampilkan Foto Terakhir di TV</p>
+                  <p class="text-xs text-zinc-500 mt-1 leading-relaxed">Pastikan TV / Laptop dan HP terhubung dengan jaringan Wi-Fi yang sama</p>
                 </div>
-                ${proj.tvDisplayEnabled ? `
-                  <div class="pt-2 border-t border-zinc-800 flex items-center justify-between gap-2">
-                    <span class="font-mono text-[11px] text-[#FF8C1A] truncate">http://${escapeHtml(state.camera.ftpIp)}:8080/tv</span>
-                    <button data-action="open-tv-preview" class="px-3 py-1.5 rounded-lg bg-[#FF7A00] text-white text-[11px] font-bold shrink-0">
-                      Pratinjau TV
-                    </button>
-                  </div>
-                ` : ''}
+                <button data-toggle="tvDisplayEnabled" class="toggle-track ${proj.tvDisplayEnabled ? 'on' : ''}" aria-label="Toggle Layar TV">
+                  <span class="toggle-thumb"></span>
+                </button>
               </div>
+
+              ${proj.tvDisplayEnabled ? `
+                <div class="rounded-2xl p-3.5 space-y-2.5" style="background-color:rgba(128,0,0,0.05); border:1px solid rgba(128,0,0,0.25);">
+                  <p class="text-[11px] font-medium" style="color:#4B5563;">Ketik alamat ini di Browser Smart TV / Laptop:</p>
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="font-mono text-sm font-extrabold truncate" style="color:#800000;">${escapeHtml(tvUrl)}</span>
+                    <div class="flex items-center gap-1.5 shrink-0">
+                      <button data-action="copy-tv-url" class="px-3.5 py-2 rounded-xl bg-[#FF7A00] text-white text-xs font-bold">Salin</button>
+                      <button data-action="detect-local-ip" class="p-2 rounded-xl border border-[#FF7A00]/45 text-[#FF8C1A]" aria-label="Segarkan IP">
+                        <i data-lucide="refresh-cw" class="w-4 h-4 ${state.camera.detectingIp ? 'animate-spin' : ''}"></i>
+                      </button>
+                    </div>
+                  </div>
+                  <p class="text-[11px]" style="color:#6B7280;">Pastikan TV / Laptop dan HP terhubung dengan jaringan Wi-Fi yang sama.</p>
+                </div>
+              ` : ''}
             `}
           </div>
 
@@ -2002,15 +2127,15 @@ ${base64}
             <div class="flex items-center justify-between gap-2">
               <div class="flex items-center gap-1.5 text-xs font-bold tracking-wide">
                 <span class="text-zinc-400 uppercase">FOTO TERBARU</span>
-                <span class="text-zinc-600">|</span>
+                <span class="text-zinc-400">|</span>
                 <span class="text-[#FF7A00]">${proj.photos.length} Foto</span>
               </div>
               <div class="flex items-center gap-2 shrink-0">
-                <button data-action="open-all-photos" class="px-2.5 py-1.5 rounded-lg border border-[#FF7A00]/60 bg-[#2A1908] text-[#FF8C1A] text-[11px] font-bold inline-flex items-center gap-1">
+                <button data-action="open-all-photos" class="px-2.5 py-1.5 rounded-lg border border-[#FF7A00]/55 bg-[#FF7A00]/10 text-[#FF8C1A] text-[11px] font-bold inline-flex items-center gap-1">
                   <i data-lucide="menu" class="w-3.5 h-3.5"></i>
                   <span>Semua Foto</span>
                 </button>
-                <button data-collapse="recent" class="text-zinc-300 hover:text-white p-0.5" aria-label="Toggle Foto Terbaru">
+                <button data-collapse="recent" class="text-zinc-500 p-0.5" aria-label="Toggle Foto Terbaru">
                   <i data-lucide="${col.recent ? 'plus' : 'minus'}" class="w-4 h-4"></i>
                 </button>
               </div>
@@ -2018,15 +2143,30 @@ ${base64}
 
             ${col.recent ? '' : (proj.photos.length === 0 ? `
               <div class="sub-box py-7 px-4 text-center space-y-1.5">
-                <p class="text-sm font-bold text-zinc-300">Belum Ada Rangkaian Foto</p>
-                <p class="text-xs text-zinc-500">Foto yang baru diambil akan berjejer di sini</p>
+                <p class="text-sm font-bold text-zinc-500">Belum Ada Rangkaian Foto</p>
+                <p class="text-xs text-zinc-400">Foto yang baru diambil akan berjejer di sini</p>
               </div>
             ` : `
-              <div class="flex gap-2.5 overflow-x-auto pb-1">
-                ${proj.photos.slice(0, 12).map(ph => `
-                  <div data-view-photo="${ph.id}" class="w-28 shrink-0 rounded-xl overflow-hidden bg-black border border-zinc-800 cursor-pointer relative">
-                    <img src="${ph.processedUrl}" alt="${escapeHtml(ph.name)}" class="w-28 h-20 object-cover" />
-                    <span class="absolute bottom-1 right-1 px-1.5 py-0.5 rounded bg-black/75 text-[9px] font-bold ${ph.uploadedDrive ? 'text-emerald-400' : 'text-zinc-300'}">${ph.uploadedDrive ? '✓' : 'Lokal'}</span>
+              <div class="space-y-2.5">
+                ${proj.photos.slice(0, 10).map((ph, idx) => `
+                  <div data-view-photo="${ph.id}" class="rounded-2xl p-2.5 flex items-center justify-between gap-3 cursor-pointer" style="background-color:#FFFFFF; border:1px solid ${idx === 0 ? '#800000' : '#E2E5EC'};">
+                    <div class="flex items-center gap-3 min-w-0">
+                      <div class="relative w-16 h-12 rounded-xl overflow-hidden bg-black shrink-0">
+                        <img src="${ph.processedUrl}" alt="${escapeHtml(ph.name)}" class="w-full h-full object-cover" />
+                        ${idx === 0 ? '<span class="absolute top-1 left-1 px-1.5 py-0.5 rounded text-[9px] font-extrabold text-white" style="background-color:#800000;">Terbaru</span>' : ''}
+                      </div>
+                      <div class="min-w-0">
+                        <p class="text-xs font-bold truncate" style="color:#111318;">${escapeHtml(ph.name)}</p>
+                        <p class="text-[11px] font-semibold mt-0.5 flex items-center gap-1.5" style="color:${ph.uploadedDrive ? '#800000' : '#6B7280'};">
+                          <span class="w-1.5 h-1.5 rounded-full" style="background-color:${ph.uploadedDrive ? '#800000' : '#9CA3AF'};"></span>
+                          <span>${ph.uploadedDrive ? 'Terupload ke Drive' : 'Tersimpan di Aplikasi'}</span>
+                        </p>
+                      </div>
+                    </div>
+                    <span class="px-2.5 py-1.5 rounded-xl text-[11px] font-bold shrink-0 inline-flex items-center gap-1" style="background-color:rgba(128,0,0,0.08); border:1px solid rgba(128,0,0,0.3); color:#800000;">
+                      <span>✓</span>
+                      <span>${ph.uploadedDrive ? 'Selesai' : 'Tersimpan'}</span>
+                    </span>
                   </div>
                 `).join('')}
               </div>
@@ -2034,19 +2174,93 @@ ${base64}
           </div>
 
           <!-- BOTTOM 3-COLUMN SUMMARY BAR: Foto Masuk | Upload Drive | Waktu Proses -->
-          <div class="card-box p-3.5 grid grid-cols-3 divide-x divide-zinc-800 text-center">
+          <div class="card-box p-3.5 grid grid-cols-3 divide-x divide-zinc-200 text-center">
             <div class="px-1">
-              <p class="text-[11px] text-zinc-400">Foto Masuk</p>
+              <p class="text-[11px] text-zinc-500">Foto Masuk</p>
               <p class="text-lg font-extrabold text-[#FF7A00] mt-1">${proj.photos.length}</p>
             </div>
             <div class="px-1">
-              <p class="text-[11px] text-zinc-400">Upload Drive</p>
+              <p class="text-[11px] text-zinc-500">Upload Drive</p>
               <p class="text-lg font-extrabold mt-1">${uploadedCount}/${proj.photos.length}</p>
             </div>
             <div class="px-1">
-              <p class="text-[11px] text-zinc-400">Waktu Proses</p>
-              <p class="text-lg font-extrabold mt-1">${proj.lastProcessMs ? proj.lastProcessMs + ' ms' : '-'}</p>
+              <p class="text-[11px] text-zinc-500">Waktu Proses</p>
+              <p class="text-lg font-extrabold mt-1">${proj.avgProcessMs ? (proj.avgProcessMs / 1000).toFixed(2) + 's' : '-'}</p>
             </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderQrFullscreenScreen() {
+      const proj = getActiveProject();
+      if (!proj || !proj.driveFolderUrl) {
+        state.screen = 'live_session';
+        return renderLiveSessionScreen();
+      }
+      return `
+        <div class="min-h-screen w-full px-6 pt-12 pb-10 flex flex-col justify-between items-center text-center" style="background-color:#FFFFFF;">
+          <div class="w-full max-w-[360px] flex flex-col items-center my-auto space-y-6">
+            <div class="space-y-2">
+              <p class="text-[11px] font-extrabold tracking-[0.22em] uppercase" style="color:#800000;">LENSALINK LIVE GALLERY</p>
+              <h1 class="text-2xl font-extrabold tracking-tight" style="color:#111318;">Scan QR untuk Download Foto</h1>
+              <p class="text-sm font-semibold" style="color:#6B7280;">Folder: ${escapeHtml(proj.driveFolderName || proj.name)}</p>
+            </div>
+
+            <div class="w-[292px] h-[292px] rounded-3xl p-4 flex items-center justify-center" style="background-color:#FFFFFF; border:1px solid #E2E5EC; box-shadow: 0 12px 36px rgba(128, 0, 0, 0.12);">
+              <div id="fullscreenQrBox" class="w-full h-full flex items-center justify-center"></div>
+            </div>
+
+            <p class="text-xs leading-relaxed max-w-[300px]" style="color:#5B6270;">
+              Arahkan kamera HP ke kode QR di atas untuk membuka album Google Drive acara secara langsung.
+            </p>
+          </div>
+
+          <div class="w-full max-w-[360px] pt-6">
+            <button type="button" data-action="go-live-session" class="w-full py-4 rounded-2xl font-bold text-sm text-white transition-all" style="background-color:#800000;">
+              Tutup Barcode
+            </button>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderPhotoFullscreenScreen() {
+      const proj = getActiveProject();
+      if (!proj || proj.photos.length === 0) {
+        state.screen = 'live_session';
+        return renderLiveSessionScreen();
+      }
+      const photo = (state.fullscreenPhotoId && proj.photos.find(p => p.id === state.fullscreenPhotoId)) || proj.photos[0];
+      const showQr = state.photoFullscreenShowQr && Boolean(proj.driveFolderUrl);
+
+      return `
+        <div class="min-h-screen w-full px-4 pt-6 pb-8 flex flex-col justify-between relative" style="background-color:#050507; color:#FFFFFF;">
+          <!-- Top Bar: Sembunyikan/Tampilkan QR | Tutup Layar Penuh -->
+          <div class="flex items-center justify-between gap-2 z-10">
+            <button type="button" data-action="toggle-photo-fs-qr" class="px-5 py-2.5 rounded-full text-xs font-bold text-white transition-colors" style="background-color:#800000;">
+              ${state.photoFullscreenShowQr ? 'Sembunyikan QR' : 'Tampilkan QR'}
+            </button>
+            <button type="button" data-action="go-live-session" class="px-5 py-2.5 rounded-full text-xs font-bold text-white transition-colors" style="background-color:rgba(255,255,255,0.08); border:1px solid rgba(255,255,255,0.28);">
+              Tutup Layar Penuh
+            </button>
+          </div>
+
+          <!-- Center Photo -->
+          <div class="flex-1 flex items-center justify-center py-6 -mx-4">
+            <img src="${photo.processedUrl}" alt="${escapeHtml(photo.name)}" class="w-full max-h-[66vh] object-contain" />
+          </div>
+
+          <!-- Bottom-right QR Overlay Card -->
+          <div class="flex items-end justify-end min-h-[156px] z-10">
+            ${showQr ? `
+              <div class="rounded-2xl p-2.5 flex flex-col items-center gap-2" style="background-color:#0B0B0F; border:1.5px solid #800000;">
+                <div class="w-32 h-32 rounded-xl bg-white p-1.5 flex items-center justify-center">
+                  <div id="photoFsQrBox" class="w-full h-full flex items-center justify-center"></div>
+                </div>
+                <span class="text-[10px] font-extrabold tracking-widest uppercase" style="color:#FFFFFF;">SCAN DOWNLOAD</span>
+              </div>
+            ` : ''}
           </div>
         </div>
       `;
@@ -2119,7 +2333,7 @@ ${base64}
             <h2 class="text-lg font-extrabold">Buat Projek Baru</h2>
             <p class="text-xs text-zinc-400 mt-1">Masukkan nama acara atau sesi pemotretan.</p>
           </div>
-          <input id="newProjectNameInput" type="text" placeholder="Contoh: Wedding Andi &amp; Budi" class="w-full px-4 py-3.5 rounded-xl bg-[#0E0E11] border border-[#2B2B33] focus:border-[#FF7A00] outline-none text-sm text-white placeholder-zinc-500" />
+          <input id="newProjectNameInput" type="text" placeholder="Nama projek" class="w-full px-4 py-3.5 rounded-xl bg-[#0E0E11] border border-[#2B2B33] focus:border-[#FF7A00] outline-none text-sm text-white placeholder-zinc-500" />
           <div class="grid grid-cols-2 gap-2.5 pt-1">
             <button id="cancelNewProjectBtn" class="py-3 rounded-xl bg-[#24242A] hover:bg-[#2E2E36] text-zinc-200 text-sm font-bold">Batal</button>
             <button id="confirmNewProjectBtn" class="py-3 rounded-xl bg-[#FF7A00] hover:bg-[#EA6A00] text-white text-sm font-bold">Buat Projek</button>
@@ -2147,36 +2361,130 @@ ${base64}
 
     function showFolderModal() {
       const proj = getActiveProject();
-      if (!proj) { showToast('Buat projek baru terlebih dahulu'); return; }
+      if (!proj) return;
+      const token = (state.googleAccount.accessToken || '').trim();
+      const initialFolders = Array.isArray(state.driveFoldersCache) ? state.driveFoldersCache : [];
+
+      const renderFolderRows = (folders) => {
+        const listEl = document.getElementById('driveFolderListContainer');
+        if (!listEl) return;
+        if (!folders || folders.length === 0) {
+          listEl.innerHTML = `
+            <div class="py-8 text-center text-xs" style="color:#6B7280;">
+              ${state.googleAccount.connected
+                ? 'Belum ada folder. Buat folder baru di atas.'
+                : 'Hubungkan akun Google Drive untuk menampilkan daftar folder, atau buat folder baru di atas.'}
+            </div>
+          `;
+          return;
+        }
+        listEl.innerHTML = folders.map((f, idx) => {
+          const selected = (proj.driveFolderId && f.id === proj.driveFolderId) || (!proj.driveFolderId && proj.driveFolderName === f.name);
+          return `
+            <button type="button" data-pick-folder-idx="${idx}" class="w-full flex items-center justify-between gap-3 py-3.5 px-2 text-left transition-colors hover:bg-black/5" style="border-bottom:1px solid #E5E7EB;">
+              <div class="flex items-center gap-3 min-w-0">
+                <svg class="w-5 h-5 shrink-0" viewBox="0 0 24 24" fill="#800000">
+                  <path d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z"/>
+                </svg>
+                <span class="text-sm font-semibold truncate" style="color:#111318;">${escapeHtml(f.name)}</span>
+              </div>
+              ${selected ? `
+                <span class="w-5 h-5 rounded-full flex items-center justify-center shrink-0" style="background-color:#22C55E; color:#FFFFFF;">
+                  <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                </span>
+              ` : ''}
+            </button>
+          `;
+        }).join('');
+
+        listEl.querySelectorAll('[data-pick-folder-idx]').forEach(btn => {
+          btn.addEventListener('click', async () => {
+            const idx = Number(btn.getAttribute('data-pick-folder-idx'));
+            const picked = folders[idx];
+            if (!picked) return;
+            proj.driveFolderName = picked.name;
+            proj.driveFolderId = picked.id || '';
+            proj.driveFolderUrl = picked.webViewLink || ('https://drive.google.com/drive/folders/' + picked.id);
+            if (picked.id && token) {
+              await ensureFolderPublicPermission(picked.id, token);
+            }
+            saveState();
+            closeModal();
+            render();
+          });
+        });
+      };
+
       openModal(`
         <div class="space-y-4">
-          <div>
-            <h2 class="text-base font-extrabold">Pilih Folder Tujuan Drive</h2>
-            <p class="text-xs text-zinc-400 mt-1">Tautan folder Google Drive ini akan diubah otomatis menjadi QR Code Tamu.</p>
+          <div class="flex items-center gap-3">
+            <button id="cancelFolderBtn" type="button" class="px-4 py-1.5 rounded-full text-xs font-semibold transition-colors" style="background-color:#F3F4F6; border:1px solid #D1D5DB; color:#111318;">
+              Tutup
+            </button>
+            <h2 class="text-base font-extrabold truncate" style="color:#111318;">Pilih Folder Google Drive</h2>
           </div>
-          <div class="space-y-2.5">
-            <input id="folderNameInput" type="text" value="${escapeHtml(proj.driveFolderName || 'Galeri ' + proj.name)}" placeholder="Nama Folder (contoh: Wedding Andi & Budi)" class="w-full px-3.5 py-3 rounded-xl bg-[#0E0E11] border border-[#2B2B33] focus:border-[#FF7A00] outline-none text-xs text-white" />
-            <input id="folderUrlInput" type="url" value="${escapeHtml(proj.driveFolderUrl || 'https://drive.google.com/drive/folders/lensalink-' + proj.id.slice(-6))}" placeholder="https://drive.google.com/drive/folders/..." class="w-full px-3.5 py-3 rounded-xl bg-[#0E0E11] border border-[#2B2B33] focus:border-[#FF7A00] outline-none text-xs text-white" />
+
+          <div class="rounded-2xl p-3.5 space-y-2.5" style="background-color:#F8F9FC; border:1px solid #E2E5EC;">
+            <label for="folderNameInput" class="block text-xs font-bold" style="color:#111318;">Nama Folder Baru</label>
+            <div class="flex items-center gap-2">
+              <input id="folderNameInput" type="text" placeholder="Contoh: Wedding_2026" class="flex-1 min-w-0 px-3.5 py-2.5 rounded-xl text-xs outline-none" style="background-color:#FFFFFF; border:1px solid #D1D5DB; color:#111318;" />
+              <button id="saveFolderBtn" type="button" class="px-4 py-2.5 rounded-xl text-xs font-bold shrink-0" style="background-color:#800000; color:#FFFFFF;">
+                Simpan
+              </button>
+            </div>
           </div>
-          <div class="grid grid-cols-2 gap-2.5">
-            <button id="cancelFolderBtn" class="py-3 rounded-xl bg-[#24242A] text-zinc-200 text-xs font-bold">Batal</button>
-            <button id="saveFolderBtn" class="py-3 rounded-xl bg-[#FF7A00] text-white text-xs font-bold">Simpan &amp; Buat QR</button>
+
+          <div id="driveFolderListContainer" class="max-h-[48vh] overflow-y-auto -mx-1 px-1">
+            <div class="py-6 text-center text-xs" style="color:#6B7280;">Memuat daftar folder Google Drive...</div>
           </div>
         </div>
       `);
+
       document.getElementById('cancelFolderBtn').addEventListener('click', closeModal);
-      document.getElementById('saveFolderBtn').addEventListener('click', () => {
-        const fname = document.getElementById('folderNameInput').value.trim();
-        const furl = document.getElementById('folderUrlInput').value.trim();
-        if (!fname || !furl) { showToast('Lengkapi nama folder dan tautan Drive'); return; }
-        proj.driveFolderName = fname;
-        proj.driveFolderUrl = furl;
-        // Folder tersimpan; hubungkan akun Google Drive untuk auto-upload real
+
+      const submitNewFolder = async () => {
+        const inputEl = document.getElementById('folderNameInput');
+        const btnEl = document.getElementById('saveFolderBtn');
+        const fname = (inputEl ? inputEl.value : '').trim();
+        if (!fname) {
+          if (inputEl) inputEl.focus();
+          return;
+        }
+        if (btnEl) {
+          btnEl.disabled = true;
+          btnEl.textContent = '...';
+        }
+        const created = await createRealDriveFolder(proj, token, fname);
+        if (!created) {
+          const fakeId = 'local-' + Date.now().toString(36);
+          const url = 'https://drive.google.com/drive/folders/' + fakeId;
+          proj.driveFolderName = fname;
+          proj.driveFolderId = '';
+          proj.driveFolderUrl = url;
+          if (!Array.isArray(state.driveFoldersCache)) state.driveFoldersCache = [];
+          state.driveFoldersCache = [
+            { id: '', name: fname, webViewLink: url },
+            ...state.driveFoldersCache.filter(x => x.name !== fname)
+          ];
+        }
         saveState();
         closeModal();
-        showToast('Folder & QR Code Tamu aktif');
         render();
+      };
+
+      document.getElementById('saveFolderBtn').addEventListener('click', submitNewFolder);
+      document.getElementById('folderNameInput').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') submitNewFolder();
       });
+
+      if (initialFolders.length > 0) {
+        renderFolderRows(initialFolders);
+      }
+      if (token) {
+        listRealDriveFolders(token).then(renderFolderRows);
+      } else {
+        renderFolderRows(initialFolders);
+      }
     }
 
     function showAllPhotosModal(proj) {
@@ -2302,53 +2610,134 @@ ${base64}
       document.body.removeChild(ta);
     }
 
+    function drawCenterLogoOnQrCanvas(canvas) {
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      const size = canvas.width;
+      const badgeSize = Math.round(size * 0.27);
+      const badgeX = Math.round((size - badgeSize) / 2);
+      const badgeY = Math.round((size - badgeSize) / 2);
+      const radius = Math.round(badgeSize * 0.22);
+
+      const paintLogo = (img) => {
+        ctx.save();
+        ctx.fillStyle = '#FFFFFF';
+        ctx.beginPath();
+        ctx.moveTo(badgeX + radius, badgeY);
+        ctx.arcTo(badgeX + badgeSize, badgeY, badgeX + badgeSize, badgeY + badgeSize, radius);
+        ctx.arcTo(badgeX + badgeSize, badgeY + badgeSize, badgeX, badgeY + badgeSize, radius);
+        ctx.arcTo(badgeX, badgeY + badgeSize, badgeX, badgeY, radius);
+        ctx.arcTo(badgeX, badgeY, badgeX + badgeSize, badgeY, radius);
+        ctx.closePath();
+        ctx.fill();
+        const pad = Math.round(badgeSize * 0.12);
+        ctx.drawImage(img, badgeX + pad, badgeY + pad, badgeSize - pad * 2, badgeSize - pad * 2);
+        ctx.restore();
+      };
+
+      const logoImg = new Image();
+      logoImg.onload = () => paintLogo(logoImg);
+      logoImg.src = LOGO_SRC;
+      if (logoImg.complete && logoImg.naturalWidth > 0) paintLogo(logoImg);
+    }
+
     function renderQrIntoElement(boxId, url) {
       const box = document.getElementById(boxId);
       if (!box || !url) return;
       box.innerHTML = '';
+
+      const outCanvas = document.createElement('canvas');
+      outCanvas.width = 256;
+      outCanvas.height = 256;
+      outCanvas.style.width = '100%';
+      outCanvas.style.height = '100%';
+      outCanvas.style.borderRadius = '8px';
+      const ctx = outCanvas.getContext('2d');
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, 256, 256);
+
       try {
         if (window.QRCode) {
-          new QRCode(box, { text: url, width: 92, height: 92, colorDark: '#000000', colorLight: '#ffffff', correctLevel: QRCode.CorrectLevel.M });
-          return;
+          const tmp = document.createElement('div');
+          tmp.style.display = 'none';
+          document.body.appendChild(tmp);
+          new QRCode(tmp, {
+            text: url,
+            width: 240,
+            height: 240,
+            colorDark: '#111318',
+            colorLight: '#FFFFFF',
+            correctLevel: QRCode.CorrectLevel.H
+          });
+          const srcCanvas = tmp.querySelector('canvas');
+          const srcImg = tmp.querySelector('img');
+          if (srcCanvas) {
+            ctx.drawImage(srcCanvas, 8, 8, 240, 240);
+            drawCenterLogoOnQrCanvas(outCanvas);
+            document.body.removeChild(tmp);
+            box.appendChild(outCanvas);
+            return;
+          } else if (srcImg) {
+            srcImg.onload = () => {
+              ctx.drawImage(srcImg, 8, 8, 240, 240);
+              drawCenterLogoOnQrCanvas(outCanvas);
+              if (tmp.parentNode) document.body.removeChild(tmp);
+            };
+            box.appendChild(outCanvas);
+            return;
+          }
+          if (tmp.parentNode) document.body.removeChild(tmp);
         }
       } catch (e) {}
-      const c = document.createElement('canvas');
-      c.width = 92; c.height = 92;
-      const ctx = c.getContext('2d');
-      ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, 92, 92);
-      ctx.fillStyle = '#000';
+
+      ctx.fillStyle = '#111318';
       const seed = url.split('').reduce((a, ch) => a + ch.charCodeAt(0), 0);
-      for (let r = 0; r < 12; r++) {
-        for (let col = 0; col < 12; col++) {
-          const isFinder = (r < 3 && col < 3) || (r < 3 && col > 8) || (r > 8 && col < 3);
-          if (isFinder || ((seed + r * 17 + col * 31) % 3 === 0)) ctx.fillRect(4 + col * 7, 4 + r * 7, 6, 6);
+      for (let r = 0; r < 16; r++) {
+        for (let col = 0; col < 16; col++) {
+          const isFinder = (r < 4 && col < 4) || (r < 4 && col > 11) || (r > 11 && col < 4);
+          if (isFinder || ((seed + r * 17 + col * 31) % 3 === 0)) ctx.fillRect(16 + col * 14, 16 + r * 14, 12, 12);
         }
       }
-      box.appendChild(c);
+      drawCenterLogoOnQrCanvas(outCanvas);
+      box.appendChild(outCanvas);
     }
 
     function downloadQrPoster(proj) {
-      if (!proj) { showToast('Buat projek baru terlebih dahulu'); return; }
-      const qrCanvas = document.querySelector('#qrPreviewBox canvas, #qrPreviewBox img, #monitorQrBox canvas, #monitorQrBox img');
-      if (!qrCanvas) { showToast('Pilih folder tujuan Drive terlebih dahulu'); return; }
+      if (!proj) return;
+      const qrCanvas = document.querySelector('#qrPreviewBox canvas, #monitorQrBox canvas');
+      if (!qrCanvas) return;
       const poster = document.createElement('canvas');
       poster.width = 600; poster.height = 760;
       const ctx = poster.getContext('2d');
-      ctx.fillStyle = '#0D0D10'; ctx.fillRect(0, 0, 600, 760);
-      ctx.strokeStyle = '#FF7A00'; ctx.lineWidth = 8; ctx.strokeRect(20, 20, 560, 720);
-      ctx.fillStyle = '#FF7A00'; ctx.font = '800 32px Inter, sans-serif'; ctx.textAlign = 'center';
+      ctx.fillStyle = '#FFFFFF'; ctx.fillRect(0, 0, 600, 760);
+      ctx.strokeStyle = '#800000'; ctx.lineWidth = 10; ctx.strokeRect(20, 20, 560, 720);
+      ctx.fillStyle = '#800000'; ctx.font = '800 32px Inter, sans-serif'; ctx.textAlign = 'center';
       ctx.fillText('LENSALINK PRO', 300, 92);
-      ctx.fillStyle = '#FFFFFF'; ctx.font = '700 28px Inter, sans-serif';
+      ctx.fillStyle = '#111318'; ctx.font = '700 26px Inter, sans-serif';
       ctx.fillText(proj.name, 300, 140);
-      ctx.fillStyle = '#FFFFFF'; ctx.fillRect(140, 185, 320, 320);
-      ctx.drawImage(qrCanvas, 160, 205, 280, 280);
-      ctx.fillStyle = '#D4D4D8'; ctx.font = '600 20px Inter, sans-serif';
-      ctx.fillText('Scan QR Code untuk melihat', 300, 570);
-      ctx.fillText('& mendownload foto acara', 300, 602);
-      ctx.fillStyle = '#FF7A00'; ctx.font = '500 16px Inter, sans-serif';
-      ctx.fillText(proj.driveFolderName, 300, 665);
-      triggerDownload(poster.toDataURL('image/png'), `QR_${proj.name.replace(/\s+/g, '_')}.png`);
-      showToast('Poster QR Code berhasil diunduh');
+      ctx.fillStyle = '#F8F9FC'; ctx.fillRect(130, 180, 340, 340);
+      ctx.strokeStyle = '#E2E5EC'; ctx.lineWidth = 2; ctx.strokeRect(130, 180, 340, 340);
+      ctx.drawImage(qrCanvas, 150, 200, 300, 300);
+      ctx.fillStyle = '#374151'; ctx.font = '600 20px Inter, sans-serif';
+      ctx.fillText('Scan QR Code untuk melihat', 300, 578);
+      ctx.fillText('& mendownload foto acara', 300, 610);
+      ctx.fillStyle = '#800000'; ctx.font = '700 17px Inter, sans-serif';
+      ctx.fillText(proj.driveFolderName || proj.name, 300, 672);
+      const dataUrl = poster.toDataURL('image/png');
+      const fileName = `QR_${proj.name.replace(/\s+/g, '_')}.png`;
+      const nativePtp = getNativePtpPlugin();
+      if (nativePtp && typeof nativePtp.saveImageToGallery === 'function') {
+        nativePtp.saveImageToGallery({
+          base64: dataUrl,
+          filename: fileName,
+          mimeType: 'image/png'
+        }).catch(() => {
+          triggerDownload(dataUrl, fileName);
+        });
+      } else {
+        triggerDownload(dataUrl, fileName);
+      }
     }
 
     // =========================================================================
@@ -2357,11 +2746,20 @@ ${base64}
     function bindScreenEvents() {
       const proj = getActiveProject();
 
+      if (proj && state.googleAccount.connected && !proj.driveFolderUrl) {
+        ensureProjectDriveFolderAuto(proj);
+      }
       if (state.screen === 'project_settings' && state.settingsTab === 'drive' && proj && proj.driveFolderUrl) {
         renderQrIntoElement('qrPreviewBox', proj.driveFolderUrl);
       }
-      if (state.screen === 'live_session' && proj && state.googleAccount.connected && proj.driveAutoUpload && proj.driveFolderUrl && !state.monitorCollapse.drive) {
+      if (state.screen === 'live_session' && proj && state.googleAccount.connected && proj.driveFolderUrl && !state.monitorCollapse.drive) {
         renderQrIntoElement('monitorQrBox', proj.driveFolderUrl);
+      }
+      if (state.screen === 'qr_fullscreen' && proj && proj.driveFolderUrl) {
+        renderQrIntoElement('fullscreenQrBox', proj.driveFolderUrl);
+      }
+      if (state.screen === 'photo_fullscreen' && proj && proj.driveFolderUrl && state.photoFullscreenShowQr) {
+        renderQrIntoElement('photoFsQrBox', proj.driveFolderUrl);
       }
 
       document.querySelectorAll('[data-open-project]').forEach(el => {
@@ -2610,6 +3008,25 @@ ${base64}
           }
           else if (act === 'open-folder-modal') showFolderModal();
           else if (act === 'download-qr') downloadQrPoster(proj);
+          else if (act === 'open-photo-fullscreen') {
+            if (!proj || proj.photos.length === 0) return;
+            state.fullscreenPhotoId = proj.photos[0].id;
+            state.photoFullscreenShowQr = true;
+            state.screen = 'photo_fullscreen';
+            render();
+          }
+          else if (act === 'toggle-photo-fs-qr') {
+            state.photoFullscreenShowQr = !state.photoFullscreenShowQr;
+            render();
+          }
+          else if (act === 'open-qr-fullscreen') {
+            if (!proj || !proj.driveFolderUrl) return;
+            state.screen = 'qr_fullscreen';
+            render();
+          }
+          else if (act === 'copy-tv-url') {
+            copyTextSafe(`http://${state.camera.ftpIp || '192.168.4.166'}:8080`);
+          }
           else if (act === 'import-preset') document.getElementById('presetImportInput').click();
           else if (act === 'toggle-compare') { state.compareHoldOriginal = !state.compareHoldOriginal; render(); }
           else if (act === 'detect-ip') detectLocalNetworkIp(state.camera.networkSource);
@@ -2867,6 +3284,85 @@ ${base64}
       }
     }
 
+    function showCameraDisconnectedModal() {
+      openModal(`
+        <div class="space-y-4">
+          <div class="rounded-2xl p-4 text-center space-y-1.5" style="background-color:#FEF2F2; border:1px solid #FECACA;">
+            <span class="inline-block px-3 py-1 rounded-full text-[10px] font-extrabold tracking-wider uppercase" style="background-color:#FEE2E2; color:#B91C1C;">Peringatan</span>
+            <p class="text-sm font-extrabold" style="color:#991B1B;">Koneksi Kamera Terputus</p>
+            <p class="text-xs leading-relaxed" style="color:#7F1D1D;">Kabel USB kamera terlepas atau kamera mati. Periksa kabel lalu tekan Hubungkan Ulang.</p>
+          </div>
+
+          <div class="text-center space-y-3 pt-1">
+            <div class="flex items-center justify-center">
+              <svg class="w-12 h-12" viewBox="0 0 24 24" fill="none" stroke="#DC2626" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M10 7v5"/>
+                <path d="M14 7v5"/>
+                <path d="M8 12h8v2a4 4 0 0 1-8 0v-2z"/>
+                <path d="M12 18v4"/>
+                <path d="M9 3h6v4H9z"/>
+                <line x1="3" y1="3" x2="21" y2="21" stroke="#DC2626" stroke-width="2.4"/>
+              </svg>
+            </div>
+            <div class="space-y-1">
+              <h3 class="text-lg font-extrabold" style="color:#111318;">Koneksi Kamera Terputus</h3>
+              <p class="text-xs leading-relaxed" style="color:#6B7280;">Kabel USB kamera terlepas atau kamera mati. Periksa kabel lalu tekan Hubungkan Ulang.</p>
+            </div>
+          </div>
+
+          <div class="space-y-2.5 pt-1">
+            <button id="reconnectCameraBtn" type="button" class="w-full py-3.5 rounded-2xl text-sm font-bold text-white flex items-center justify-center gap-2 transition-colors" style="background-color:#800000;">
+              <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+                <polyline points="21 3 21 9 15 9"/>
+              </svg>
+              <span>Hubungkan Ulang</span>
+            </button>
+            <button id="exitSessionFromDisconnectBtn" type="button" class="w-full py-3.5 rounded-2xl text-sm font-bold transition-colors" style="background-color:#FEE2E2; color:#991B1B;">
+              Keluar dari Sesi
+            </button>
+          </div>
+        </div>
+      `);
+
+      const reconBtn = document.getElementById('reconnectCameraBtn');
+      if (reconBtn) {
+        reconBtn.addEventListener('click', async () => {
+          const nativePtp = getNativePtpPlugin();
+          if (nativePtp && typeof nativePtp.connectCamera === 'function') {
+            reconBtn.disabled = true;
+            reconBtn.textContent = 'Menghubungkan...';
+            try {
+              const res = await nativePtp.connectCamera();
+              if (res && res.connected) {
+                state.camera.connected = true;
+                state.camera.locked = true;
+                state.camera.model = res.model || 'Kamera USB PTP';
+                saveState();
+                closeModal();
+                render();
+                return;
+              }
+            } catch (e) {}
+            reconBtn.disabled = false;
+            reconBtn.textContent = 'Hubungkan Ulang';
+          }
+          closeModal();
+          state.screen = 'connect_camera';
+          render();
+        });
+      }
+
+      const exitBtn = document.getElementById('exitSessionFromDisconnectBtn');
+      if (exitBtn) {
+        exitBtn.addEventListener('click', () => {
+          closeModal();
+          state.screen = 'project_detail';
+          render();
+        });
+      }
+    }
+
     function initNativePtpListeners() {
       const ptp = getNativePtpPlugin();
       if (!ptp || window.__lensalinkPtpBound) return;
@@ -2879,8 +3375,10 @@ ${base64}
         render();
       });
       ptp.addListener('onCameraDisconnected', (info) => {
-        // Jika konektivitas dikunci, tetap pertahankan status terhubung kecuali dilepas manual
-        if (state.camera.locked && !(info && info.manual)) {
+        const isManual = Boolean(info && info.manual);
+        const isDetached = Boolean(info && info.detached);
+        const wasConnected = state.camera.connected;
+        if (state.camera.locked && !isManual && !isDetached) {
           return;
         }
         state.camera.connected = false;
@@ -2888,6 +3386,9 @@ ${base64}
         state.camera.model = '';
         saveState();
         render();
+        if (!isManual && (wasConnected || isDetached)) {
+          showCameraDisconnectedModal();
+        }
       });
       if (typeof ptp.getConnectionStatus === 'function') {
         ptp.getConnectionStatus().then((st) => {
@@ -2895,14 +3396,58 @@ ${base64}
             state.camera.connected = true;
             state.camera.locked = Boolean(st.locked !== false);
             if (st.model) state.camera.model = st.model;
+            if (state.screen === 'account_login') {
+              try {
+                const lNav = JSON.parse(localStorage.getItem('lensalink_last_nav_v1') || 'null');
+                const validScreens = ['home', 'project_detail', 'project_settings', 'connect_camera', 'live_session', 'lainnya'];
+                if (lNav && validScreens.includes(lNav.screen)) {
+                  state.screen = lNav.screen;
+                  if (lNav.activeTab) state.activeTab = lNav.activeTab;
+                  if (['drive', 'preset', 'kompresi'].includes(lNav.settingsTab)) state.settingsTab = lNav.settingsTab;
+                  if (lNav.activeProjectId && state.projects.some(p => p.id === lNav.activeProjectId)) {
+                    state.activeProjectId = lNav.activeProjectId;
+                  }
+                }
+              } catch (e) {}
+            }
             saveState();
             render();
+          } else if (state.camera.mode === 'usb') {
+            if (state.camera.connected) {
+              state.camera.connected = false;
+              state.camera.locked = false;
+              state.camera.model = '';
+              saveState();
+              render();
+            }
+            if (typeof ptp.connectCamera === 'function') {
+              ptp.connectCamera().catch(() => {});
+            }
           }
         }).catch(() => {});
       }
+      const processedPtpIds = window.__lensalinkProcessedPtpIds || (window.__lensalinkProcessedPtpIds = new Set());
       ptp.addListener('onPhotoReceived', (payload) => {
+        const pid = payload && payload.ptpId ? String(payload.ptpId) : '';
+        if (pid) {
+          if (typeof ptp.ackPhoto === 'function') {
+            try { ptp.ackPhoto({ id: pid }); } catch (e) {}
+          }
+          if (processedPtpIds.has(pid)) return;
+          processedPtpIds.add(pid);
+        }
         handleRealtimePtpPhoto(payload);
       });
+      const flushQueued = () => {
+        if (typeof ptp.flushPendingPhotos === 'function') {
+          ptp.flushPendingPhotos().catch(() => {});
+        }
+      };
+      flushQueued();
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') flushQueued();
+      });
+      window.addEventListener('focus', flushQueued);
     }
 
     document.getElementById('directCameraInput').addEventListener('change', async (e) => {

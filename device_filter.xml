@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Canon (700D, 1300D, EOS M, EOS R, dll.) -->
+    <usb-device vendor-id="1193" />
+    <!-- Sony Alpha / Cyber-shot -->
+    <usb-device vendor-id="1356" />
+    <!-- Nikon DSLR / Z Series -->
+    <usb-device vendor-id="1200" />
+    <!-- Fujifilm X / GFX Series -->
+    <usb-device vendor-id="1227" />
+    <!-- Generic PTP Still Image Camera Class -->
+    <usb-device class="6" subclass="1" protocol="1" />
+</resources>

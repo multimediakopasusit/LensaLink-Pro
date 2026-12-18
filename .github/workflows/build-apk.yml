@@ -42,6 +42,8 @@ jobs:
 
       - name: Build Debug APK
         run: |
+          mkdir -p ~/.android
+          if [ -f android-plugin/lensalink-debug.keystore ]; then cp android-plugin/lensalink-debug.keystore ~/.android/debug.keystore; echo "Using fixed lensalink-debug.keystore"; fi
           cd android
           chmod +x gradlew
           ./gradlew assembleDebug

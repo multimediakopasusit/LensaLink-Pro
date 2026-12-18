@@ -599,10 +599,39 @@ public class UsbPtpCameraPlugin extends Plugin {
             return false;
         }
 
+        // Stabilisasi endpoint USB (penting untuk Samsung/Android + Sony A7 III)
+        try { conn.setInterface(ptpIntf); } catch (Exception ignored) {}
+        try {
+            // USB_REQ_CLEAR_FEATURE (0x01), ENDPOINT_HALT (0x00) pada epOut & epIn
+            conn.controlTransfer(0x02, 0x01, 0, epOut.getAddress(), null, 0, 500);
+            conn.controlTransfer(0x02, 0x01, 0, epIn.getAddress(), null, 0, 500);
+            if (epInt != null) conn.controlTransfer(0x02, 0x01, 0, epInt.getAddress(), null, 0, 500);
+        } catch (Exception ignored) {}
+        try { Thread.sleep(300); } catch (InterruptedException ignored) {}
+
         sonyTxId = 1;
         try {
-            // 1. OpenSession(1)
-            PtpResult rOpen = ptpCommand(conn, epOut, epIn, PTP_OC_OPEN_SESSION, new int[]{1}, 3000);
+            // 1. OpenSession(1) dengan retry hingga 3x agar tahan delay enumerasi USB-C
+            PtpResult rOpen = null;
+            IOException lastOpenErr = null;
+            for (int attempt = 1; attempt <= 3; attempt++) {
+                try {
+                    rOpen = ptpCommand(conn, epOut, epIn, PTP_OC_OPEN_SESSION, new int[]{1}, 3000);
+                    lastOpenErr = null;
+                    break;
+                } catch (IOException ioEx) {
+                    lastOpenErr = ioEx;
+                    Log.w(TAG, "OpenSession attempt " + attempt + " failed: " + ioEx.getMessage());
+                    try {
+                        conn.controlTransfer(0x02, 0x01, 0, epOut.getAddress(), null, 0, 500);
+                        conn.controlTransfer(0x02, 0x01, 0, epIn.getAddress(), null, 0, 500);
+                    } catch (Exception ignored) {}
+                    try { Thread.sleep(350); } catch (InterruptedException ignored) {}
+                }
+            }
+            if (rOpen == null) {
+                throw (lastOpenErr != null ? lastOpenErr : new IOException("OpenSession gagal setelah 3 percobaan"));
+            }
             if (rOpen.responseCode != PTP_RC_OK && rOpen.responseCode != PTP_RC_SESSION_ALREADY_OPEN) {
                 sDiagLastErr = "sdio:open=0x" + Integer.toHexString(rOpen.responseCode);
                 conn.releaseInterface(ptpIntf);
@@ -871,7 +900,7 @@ public class UsbPtpCameraPlugin extends Plugin {
         byte[] cmdBytes = cmd.array();
         int sent = conn.bulkTransfer(epOut, cmdBytes, cmdBytes.length, timeoutMs);
         if (sent != cmdBytes.length) {
-            throw new IOException("PTP bulk OUT gagal untuk opcode 0x" + Integer.toHexString(opCode));
+            throw new IOException("PTP bulk OUT gagal (sent=" + sent + "/" + cmdBytes.length + ", ep=0x" + Integer.toHexString(epOut.getAddress()) + ") opcode 0x" + Integer.toHexString(opCode));
         }
 
         PtpResult result = new PtpResult();

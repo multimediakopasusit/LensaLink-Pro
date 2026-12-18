@@ -42,8 +42,12 @@ jobs:
 
       - name: Build Debug APK
         run: |
-          mkdir -p ~/.android
-          if [ -f android-plugin/lensalink-debug.keystore ]; then cp android-plugin/lensalink-debug.keystore ~/.android/debug.keystore; echo "Using fixed lensalink-debug.keystore"; fi
+          if [ ! -f android-plugin/lensalink-debug.keystore ]; then echo "ERROR: android-plugin/lensalink-debug.keystore belum diunggah!"; exit 1; fi
+          cp android-plugin/lensalink-debug.keystore android/app/lensalink-debug.keystore
+          mkdir -p ~/.android "${ANDROID_USER_HOME:-$HOME/.android}"
+          cp android-plugin/lensalink-debug.keystore ~/.android/debug.keystore
+          cp android-plugin/lensalink-debug.keystore "${ANDROID_USER_HOME:-$HOME/.android}/debug.keystore"
+          python3 -c 'p="android/app/build.gradle"; s=open(p).read(); cfg="    signingConfigs {\n        debug {\n            storeFile file(\"lensalink-debug.keystore\")\n            storePassword \"android\"\n            keyAlias \"androiddebugkey\"\n            keyPassword \"android\"\n        }\n    }\n    buildTypes {"; s=s.replace("buildTypes {",cfg,1) if "lensalink-debug.keystore" not in s else s; open(p,"w").write(s); print("Configured fixed signingConfigs.debug in build.gradle")'
           cd android
           chmod +x gradlew
           ./gradlew assembleDebug

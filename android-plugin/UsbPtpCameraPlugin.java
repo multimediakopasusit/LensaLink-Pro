@@ -663,7 +663,7 @@ public class UsbPtpCameraPlugin extends Plugin {
 
                     // 1. Cek Interrupt-IN endpoint untuk event Sony 0xC201 atau PTP 0x4002
                     if (epInt != null) {
-                        int n = conn.bulkTransfer(epInt, intBuf, intBuf.length, 300);
+                        int n = conn.bulkTransfer(epInt, intBuf, intBuf.length, 35);
                         if (n >= 12) {
                             ByteBuffer bb = ByteBuffer.wrap(intBuf, 0, n).order(ByteOrder.LITTLE_ENDIAN);
                             int len = bb.getInt();
@@ -679,15 +679,20 @@ public class UsbPtpCameraPlugin extends Plugin {
                             consecutiveErrors = 0;
                         }
                     } else {
-                        Thread.sleep(250);
+                        Thread.sleep(25);
                     }
 
-                    // 2. Fallback polling ringan SDIO_GetAllExtDevicePropInfo untuk menjaga sesi tetap hidup
+                    // 2. Fallback polling SDIO_GetAllExtDevicePropInfo (0x9209) + cek properti 0xD215 (ObjectInMemory)
+                    // Sony A7 III sering menandakan foto siap di RAM (0xFFFFC001) lewat 0xD215 tanpa event interrupt
                     if (!objectReady) {
                         synchronized (conn) {
-                            PtpResult propRes = ptpCommand(conn, epOut, epIn, SONY_OC_SDIO_GET_ALL_EXT_DEVICE_PROP_INFO, new int[]{}, 2000);
+                            PtpResult propRes = ptpCommand(conn, epOut, epIn, SONY_OC_SDIO_GET_ALL_EXT_DEVICE_PROP_INFO, new int[]{}, 500);
                             if (propRes.responseCode == PTP_RC_OK) {
                                 consecutiveErrors = 0;
+                                if (isSonyObjectInMemoryReady(propRes.data)) {
+                                    objectReady = true;
+                                    targetHandle = SONY_OBJ_HANDLE_RAM;
+                                }
                             }
                         }
                     }
@@ -713,25 +718,60 @@ public class UsbPtpCameraPlugin extends Plugin {
         sonyThread.start();
     }
 
+    /**
+     * Cek properti Sony SDIO 0xD215 (ObjectInMemory, UINT16 = 0x0004) di dataset 0x9209.
+     * Bit 0x8000 (nilai >= 0x8000) menandakan ada foto siap diambil dari handle RAM 0xFFFFC001.
+     */
+    private boolean isSonyObjectInMemoryReady(byte[] data) {
+        if (data == null || data.length < 10) return false;
+        try {
+            // Cari pola little-endian: propCode 0xD215 (0x15, 0xD2) + dataType UINT16 (0x04, 0x00)
+            for (int i = 0; i <= data.length - 10; i++) {
+                if ((data[i] & 0xFF) == 0x15
+                        && (data[i + 1] & 0xFF) == 0xD2
+                        && (data[i + 2] & 0xFF) == 0x04
+                        && (data[i + 3] & 0xFF) == 0x00) {
+                    int currentVal = (data[i + 8] & 0xFF) | ((data[i + 9] & 0xFF) << 8);
+                    return (currentVal & 0x8000) != 0 && currentVal > 0x8000;
+                }
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
+
     private void fetchSonyObject(UsbDeviceConnection conn, UsbEndpoint epOut, UsbEndpoint epIn, int handle) {
         synchronized (conn) {
             try {
-                PtpResult infoRes = ptpCommand(conn, epOut, epIn, PTP_OC_GET_OBJECT_INFO, new int[]{handle}, 5000);
-                if (infoRes.responseCode != PTP_RC_OK) return;
+                String filename = null;
+                boolean isJpegFormat = false;
+                PtpResult infoRes = ptpCommand(conn, epOut, epIn, PTP_OC_GET_OBJECT_INFO, new int[]{handle}, 1200);
+                if (infoRes.responseCode == PTP_RC_OK && infoRes.data != null && infoRes.data.length >= 6) {
+                    int objFormat = (infoRes.data[4] & 0xFF) | ((infoRes.data[5] & 0xFF) << 8);
+                    if (objFormat == 0x3801) isJpegFormat = true; // EXIF/JPEG
+                    filename = parsePtpObjectInfoFilename(infoRes.data);
+                } else if (handle != SONY_OBJ_HANDLE_RAM) {
+                    return;
+                }
 
-                String filename = parsePtpObjectInfoFilename(infoRes.data);
                 if (filename == null || filename.isEmpty()) {
                     filename = "SONY_" + System.currentTimeMillis() + ".jpg";
                 }
                 String lower = filename.toLowerCase();
-                // Prioritaskan JPEG agar langsung tampil instan
-                if (!(lower.endsWith(".jpg") || lower.endsWith(".jpeg"))) {
+                // Lewati file RAW/video agar antrean RAM tidak macet
+                if (!isJpegFormat && (lower.endsWith(".arw") || lower.endsWith(".mp4") || lower.endsWith(".mov"))) {
                     return;
                 }
 
-                PtpResult objRes = ptpCommand(conn, epOut, epIn, PTP_OC_GET_OBJECT, new int[]{handle}, 15000);
-                if (objRes.responseCode != PTP_RC_OK || objRes.data == null || objRes.data.length == 0) {
+                PtpResult objRes = ptpCommand(conn, epOut, epIn, PTP_OC_GET_OBJECT, new int[]{handle}, 8000);
+                if (objRes.responseCode != PTP_RC_OK || objRes.data == null || objRes.data.length < 4) {
                     return;
+                }
+                // Verifikasi header JPEG (FF D8) supaya foto non-JPEG tidak merusak preview
+                if ((objRes.data[0] & 0xFF) != 0xFF || (objRes.data[1] & 0xFF) != 0xD8) {
+                    return;
+                }
+                if (!(lower.endsWith(".jpg") || lower.endsWith(".jpeg"))) {
+                    filename = filename + ".jpg";
                 }
 
                 emitPhotoSafely(filename, objRes.data);

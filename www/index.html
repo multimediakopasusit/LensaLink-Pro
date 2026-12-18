@@ -333,10 +333,10 @@
         labelEn: 'Fast',
         title: 'Mode Cepat (Upload Instan)',
         titleEn: 'Fast Mode (Instant Upload)',
-        desc: 'Resolusi optimal web (hingga 2048px) + Kualitas JPEG 85% (~800 KB–2 MB). Sangat cepat untuk upload real-time di jaringan seluler.',
-        descEn: 'Web-optimized resolution (up to 2048px) + 85% JPEG Quality (~800 KB–2 MB). Ultra-fast real-time upload over mobile networks.',
-        maxDim: 2048,
-        quality: 0.85
+        desc: 'Resolusi optimal cepat (hingga 1600px) + Kualitas JPEG 80% (~300–900 KB). Target proses aplikasi di bawah 200ms untuk upload instan.',
+        descEn: 'Ultra-fast resolution (up to 1600px) + 80% JPEG Quality (~300–900 KB). Targets sub-200ms processing for instant upload.',
+        maxDim: 1600,
+        quality: 0.80
       }
     };
 
@@ -416,7 +416,7 @@
         presetId: 'original',
         presetIntensity: 100,
         presetPreviewMode: 'sample', // 'session' | 'sample'
-        compression: 'balanced', // 'high' | 'balanced' | 'fast'
+        compression: 'fast', // 'high' | 'balanced' | 'fast'
         tvDisplayEnabled: false,
         lastProcessMs: null,
         photos: [] // { id, name, originalUrl, processedUrl, sizeKB, uploadedDrive, processMs, timestamp }
@@ -708,8 +708,14 @@
 
     async function processPhotoWithProject(srcUrl, proj) {
       const t0 = performance.now();
+      const comp = COMPRESSION_MODES[proj.compression] || COMPRESSION_MODES.fast;
+      // Jalur kilat (<20ms): jika preset Asli/Original, lewati proses canvas agar foto langsung tampil
+      if ((!proj.presetId || proj.presetId === 'original') && typeof srcUrl === 'string' && srcUrl.startsWith('data:image/')) {
+        const fastSizeKB = Math.max(12, Math.round((srcUrl.length * 3) / 4 / 1024));
+        const fastMs = Math.max(1, Math.round(performance.now() - t0));
+        return { dataUrl: srcUrl, sizeKB: fastSizeKB, processMs: fastMs };
+      }
       const img = await loadImage(srcUrl);
-      const comp = COMPRESSION_MODES[proj.compression] || COMPRESSION_MODES.balanced;
       let targetW = img.naturalWidth || 900;
       let targetH = img.naturalHeight || 600;
       if (comp.maxDim > 0 && Math.max(targetW, targetH) > comp.maxDim) {

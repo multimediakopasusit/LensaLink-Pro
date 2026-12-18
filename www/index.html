@@ -713,7 +713,7 @@
       if ((!proj.presetId || proj.presetId === 'original') && typeof srcUrl === 'string' && srcUrl.startsWith('data:image/')) {
         const fastSizeKB = Math.max(12, Math.round((srcUrl.length * 3) / 4 / 1024));
         const fastMs = Math.max(1, Math.round(performance.now() - t0));
-        return { dataUrl: srcUrl, sizeKB: fastSizeKB, processMs: fastMs };
+        return { processedUrl: srcUrl, sizeKB: fastSizeKB, processMs: fastMs };
       }
       const img = await loadImage(srcUrl);
       let targetW = img.naturalWidth || 900;
@@ -3380,6 +3380,7 @@ ${base64}
       saveState();
       showToast(uploadedCount > 0 ? `${files.length} foto diproses & ${uploadedCount} terunggah ke Drive` : `${files.length} foto diproses & disimpan lokal`);
       render();
+      if (proj.tvDisplayEnabled) syncTvServerState(proj, false);
     }
 
     // =========================================================================
@@ -3413,7 +3414,6 @@ ${base64}
       proj.photos.unshift(photoObj);
       saveState();
       render();
-      if (proj.tvDisplayEnabled) syncTvServerState(proj, false); // Render instan sebelum upload cloud agar tidak ada delay tampilan
       if (proj.tvDisplayEnabled) syncTvServerState(proj, false);
 
       if (state.googleAccount.connected && proj.driveAutoUpload) {

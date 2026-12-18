@@ -732,7 +732,7 @@ public class UsbPtpCameraPlugin extends Plugin {
                         && (data[i + 2] & 0xFF) == 0x04
                         && (data[i + 3] & 0xFF) == 0x00) {
                     int currentVal = (data[i + 8] & 0xFF) | ((data[i + 9] & 0xFF) << 8);
-                    return (currentVal & 0x8000) != 0 && currentVal > 0x8000;
+                    return (currentVal & 0x8000) != 0;
                 }
             }
         } catch (Exception ignored) {}

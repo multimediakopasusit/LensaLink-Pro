@@ -77,9 +77,15 @@ public class UsbPtpCameraPlugin extends Plugin {
     // Sony SDIO PC Remote OpCodes, Events & RAM Buffer Object Handle
     private static final int SONY_OC_SDIO_CONNECT = 0x9201;
     private static final int SONY_OC_SDIO_GET_EXT_DEVICE_INFO = 0x9202;
+    private static final int SONY_OC_SDIO_SET_EXT_DEVICE_PROP_VALUE = 0x9205;
     private static final int SONY_OC_SDIO_GET_ALL_EXT_DEVICE_PROP_INFO = 0x9209;
+    private static final int SONY_DPC_STILL_IMAGE_SAVE_DEST = 0xD222; // 0x0011 = PC + Camera (SD Card)
+    private static final int SONY_SAVE_DEST_PC_AND_CAMERA = 0x0011;
     private static final int SONY_EVENT_OBJECT_ADDED = 0xC201;
     private static final int SONY_OBJ_HANDLE_RAM = 0xFFFFC001;
+
+    private static volatile boolean sKeepAliveLocked = false;
+    private static volatile String sActiveModelName = "";
 
     private UsbManager usbManager;
     private MtpDevice activeMtpDevice;
@@ -118,7 +124,9 @@ public class UsbPtpCameraPlugin extends Plugin {
                 }
             } else if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(action)) {
                 closeCamera();
-                notifyListeners("onCameraDisconnected", new JSObject());
+                JSObject detached = new JSObject();
+                detached.put("detached", true);
+                notifyListeners("onCameraDisconnected", detached);
             }
         }
     };
@@ -155,8 +163,23 @@ public class UsbPtpCameraPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void getConnectionStatus(PluginCall call) {
+        JSObject ret = new JSObject();
+        boolean alive = (isMonitoring.get() && (activeMtpDevice != null || isSonySdioActive.get()));
+        ret.put("connected", alive);
+        ret.put("locked", sKeepAliveLocked);
+        ret.put("model", sActiveModelName != null ? sActiveModelName : "");
+        call.resolve(ret);
+    }
+
+    @PluginMethod
     public void disconnectCamera(PluginCall call) {
+        sKeepAliveLocked = false;
+        sActiveModelName = "";
         closeCamera();
+        JSObject detached = new JSObject();
+        detached.put("manual", true);
+        notifyListeners("onCameraDisconnected", detached);
         call.resolve();
     }
 
@@ -253,9 +276,12 @@ public class UsbPtpCameraPlugin extends Plugin {
             }
             if (modelName == null || modelName.trim().isEmpty()) modelName = "Kamera USB PTP";
 
+            sKeepAliveLocked = true;
+            sActiveModelName = modelName.trim();
             JSObject payload = new JSObject();
             payload.put("connected", true);
-            payload.put("model", modelName.trim());
+            payload.put("locked", true);
+            payload.put("model", sActiveModelName);
             payload.put("mode", "MTP/PTP");
             notifyListeners("onCameraConnected", payload);
             if (call != null) call.resolve(payload);
@@ -337,6 +363,17 @@ public class UsbPtpCameraPlugin extends Plugin {
                 return false;
             }
 
+            // 5. Set Still Image Save Dest = PC + Camera (0x0011) agar foto juga tersimpan di SD Card kamera
+            try {
+                byte[] saveDestVal = new byte[]{
+                    (byte) (SONY_SAVE_DEST_PC_AND_CAMERA & 0xFF),
+                    (byte) ((SONY_SAVE_DEST_PC_AND_CAMERA >> 8) & 0xFF)
+                };
+                ptpCommandWithData(conn, epOut, epIn, SONY_OC_SDIO_SET_EXT_DEVICE_PROP_VALUE, new int[]{SONY_DPC_STILL_IMAGE_SAVE_DEST}, saveDestVal, 2000);
+            } catch (Exception e) {
+                Log.w(TAG, "Tidak bisa mengubah Save Dest via SDIO (atur PC+Camera di menu kamera): " + e.getMessage());
+            }
+
             activeConnection = conn;
             activeSonyInterface = ptpIntf;
             sonyEpOut = epOut;
@@ -348,9 +385,12 @@ public class UsbPtpCameraPlugin extends Plugin {
             String modelName = device.getProductName();
             if (modelName == null || modelName.trim().isEmpty()) modelName = "Sony Alpha (PC Remote)";
 
+            sKeepAliveLocked = true;
+            sActiveModelName = modelName.trim();
             JSObject payload = new JSObject();
             payload.put("connected", true);
-            payload.put("model", modelName.trim());
+            payload.put("locked", true);
+            payload.put("model", sActiveModelName);
             payload.put("mode", "Sony SDIO PC Remote");
             notifyListeners("onCameraConnected", payload);
             if (call != null) call.resolve(payload);
@@ -535,6 +575,48 @@ public class UsbPtpCameraPlugin extends Plugin {
         }
     }
 
+    private PtpResult ptpCommandWithData(UsbDeviceConnection conn, UsbEndpoint epOut, UsbEndpoint epIn, int opCode, int[] params, byte[] outData, int timeoutMs) throws IOException {
+        int txId = sonyTxId++;
+        int paramCount = (params != null) ? params.length : 0;
+        int cmdLen = 12 + (paramCount * 4);
+        ByteBuffer cmd = ByteBuffer.allocate(cmdLen).order(ByteOrder.LITTLE_ENDIAN);
+        cmd.putInt(cmdLen);
+        cmd.putShort((short) PTP_CONTAINER_COMMAND);
+        cmd.putShort((short) opCode);
+        cmd.putInt(txId);
+        for (int i = 0; i < paramCount; i++) {
+            cmd.putInt(params[i]);
+        }
+        byte[] cmdBytes = cmd.array();
+        if (conn.bulkTransfer(epOut, cmdBytes, cmdBytes.length, timeoutMs) != cmdBytes.length) {
+            throw new IOException("PTP cmd OUT gagal: 0x" + Integer.toHexString(opCode));
+        }
+
+        int dataLen = 12 + outData.length;
+        ByteBuffer dataPkt = ByteBuffer.allocate(dataLen).order(ByteOrder.LITTLE_ENDIAN);
+        dataPkt.putInt(dataLen);
+        dataPkt.putShort((short) PTP_CONTAINER_DATA);
+        dataPkt.putShort((short) opCode);
+        dataPkt.putInt(txId);
+        dataPkt.put(outData);
+        byte[] dataBytes = dataPkt.array();
+        if (conn.bulkTransfer(epOut, dataBytes, dataBytes.length, timeoutMs) != dataBytes.length) {
+            throw new IOException("PTP data OUT gagal: 0x" + Integer.toHexString(opCode));
+        }
+
+        PtpResult result = new PtpResult();
+        byte[] readBuf = new byte[512];
+        int n = conn.bulkTransfer(epIn, readBuf, readBuf.length, timeoutMs);
+        if (n < 12) {
+            throw new IOException("PTP resp IN timeout: " + n);
+        }
+        ByteBuffer hdr = ByteBuffer.wrap(readBuf, 0, 12).order(ByteOrder.LITTLE_ENDIAN);
+        hdr.getInt(); // len
+        hdr.getShort(); // type
+        result.responseCode = hdr.getShort() & 0xFFFF;
+        return result;
+    }
+
     // =========================================================================
     // STANDARD MTP/PTP LOOP (CANON, NIKON, FUJIFILM, SONY MODE MTP)
     // =========================================================================
@@ -633,9 +715,11 @@ public class UsbPtpCameraPlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
-        closeCamera();
-        transferExecutor.shutdownNow();
         try { getContext().unregisterReceiver(usbReceiver); } catch (Exception ignored) {}
+        if (!sKeepAliveLocked) {
+            closeCamera();
+            transferExecutor.shutdownNow();
+        }
         super.handleOnDestroy();
     }
 }

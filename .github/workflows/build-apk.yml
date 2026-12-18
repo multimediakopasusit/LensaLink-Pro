@@ -1,0 +1,65 @@
+name: Build LensaLink Pro v2.3 APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install Capacitor & GoogleAuth Plugin
+        run: |
+          npm install
+          npx cap add android
+
+      - name: Inject App Icon, Native USB PTP Plugin, GoogleAuth & Manifest
+        run: |
+          mkdir -p android/app/src/main/java/com/lensalink/pro
+          mkdir -p android/app/src/main/res/xml
+          cp android-plugin/UsbPtpCameraPlugin.java android/app/src/main/java/com/lensalink/pro/
+          cp android-plugin/CameraKeepAliveService.java android/app/src/main/java/com/lensalink/pro/
+          cp android-plugin/MainActivity.java android/app/src/main/java/com/lensalink/pro/
+          cp android-plugin/device_filter.xml android/app/src/main/res/xml/
+          python3 -c 'import glob,shutil,os; icon="android-plugin/app_icon.png"; assert os.path.exists(icon), "app_icon.png missing!"; rm=glob.glob("android/app/src/main/res/mipmap-anydpi-v26/ic_launcher*.xml")+glob.glob("android/app/src/main/res/mipmap-*/ic_launcher_foreground.png"); [os.remove(f) for f in rm]; tgts=glob.glob("android/app/src/main/res/mipmap-*/ic_launcher.png")+glob.glob("android/app/src/main/res/mipmap-*/ic_launcher_round.png"); [shutil.copy2(icon,f) for f in tgts]; print("App icon replaced:",len(tgts),"removed adaptive:",len(rm))'
+          python3 -c 'p="android/app/src/main/AndroidManifest.xml"; s=open(p).read(); perms=["android.permission.WAKE_LOCK","android.permission.FOREGROUND_SERVICE","android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE","android.permission.POST_NOTIFICATIONS"]; addp="".join(["    <uses-permission android:name=\""+pm+"\" />\n" for pm in perms if pm not in s]); feat=("    <uses-feature android:name=\"android.hardware.usb.host\" android:required=\"false\" />\n" if "android.hardware.usb.host" not in s else ""); s=s.replace("<application",addp+feat+"    <application",1); i="<intent-filter><action android:name=\"android.hardware.usb.action.USB_DEVICE_ATTACHED\" /></intent-filter><meta-data android:name=\"android.hardware.usb.action.USB_DEVICE_ATTACHED\" android:resource=\"@xml/device_filter\" /></activity>"; s=s.replace("</activity>",i,1) if "USB_DEVICE_ATTACHED" not in s else s; svc="    <service android:name=\"com.lensalink.pro.CameraKeepAliveService\" android:exported=\"false\" android:foregroundServiceType=\"connectedDevice\" />\n    </application>"; s=s.replace("</application>",svc,1) if "CameraKeepAliveService" not in s else s; open(p,"w").write(s)'
+          python3 -c 'import json; c=json.load(open("capacitor.config.json")); ga=c.setdefault("plugins",{}).setdefault("GoogleAuth",{}); cid=(ga.get("serverClientId") or ga.get("clientId") or ga.get("androidClientId") or "").strip(); ga["serverClientId"]=cid; ga["clientId"]=cid; ga["androidClientId"]=cid; ga["forceCodeForRefreshToken"]=False; json.dump(c,open("capacitor.config.json","w"),indent=2); sp="android/app/src/main/res/values/strings.xml"; s=open(sp).read(); print("WARNING: serverClientId masih placeholder!") if ("ISI_WEB_CLIENT_ID" in cid or not cid) else print("serverClientId OK"); add=""; add+=("" if "server_client_id" in s else "    <string name=\"server_client_id\">"+cid+"</string>\n"); add+=("" if "default_web_client_id" in s else "    <string name=\"default_web_client_id\">"+cid+"</string>\n"); s=s.replace("</resources>",add+"</resources>",1) if (cid and add) else s; open(sp,"w").write(s)'
+          npx cap sync android
+
+      - name: Build Debug APK
+        run: |
+          if [ ! -f android-plugin/lensalink-debug.keystore ]; then echo "ERROR: android-plugin/lensalink-debug.keystore belum diunggah!"; exit 1; fi
+          cp android-plugin/lensalink-debug.keystore android/app/lensalink-debug.keystore
+          mkdir -p ~/.android "${ANDROID_USER_HOME:-$HOME/.android}"
+          cp android-plugin/lensalink-debug.keystore ~/.android/debug.keystore
+          cp android-plugin/lensalink-debug.keystore "${ANDROID_USER_HOME:-$HOME/.android}/debug.keystore"
+          python3 -c 'p="android/app/build.gradle"; s=open(p).read(); cfg="    signingConfigs {\n        debug {\n            storeFile file(\"lensalink-debug.keystore\")\n            storePassword \"android\"\n            keyAlias \"androiddebugkey\"\n            keyPassword \"android\"\n        }\n    }\n    buildTypes {"; s=s.replace("buildTypes {",cfg,1) if "lensalink-debug.keystore" not in s else s; open(p,"w").write(s); print("Configured fixed signingConfigs.debug in build.gradle")'
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk ../LensaLinkPro-v2.3.apk
+
+      - name: Show APK SHA-1 (for Google Cloud Console)
+        run: |
+          keytool -list -v -keystore android/app/lensalink-debug.keystore -storepass android -alias androiddebugkey | grep -E "SHA1:|SHA256:" || true
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LensaLinkPro-v2.3-APK
+          path: LensaLinkPro-v2.3.apk

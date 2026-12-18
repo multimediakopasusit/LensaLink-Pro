@@ -536,6 +536,9 @@ public class UsbPtpCameraPlugin extends Plugin {
             activeConnection = conn;
             activeMtpDevice = mtp;
             sDiagMode = "MTP";
+            if (device.getVendorId() != VENDOR_SONY) {
+                sDiagLastErr = "-";
+            }
             emitDiag(true);
 
             String modelName = device.getProductName();
@@ -584,12 +587,14 @@ public class UsbPtpCameraPlugin extends Plugin {
             }
         }
         if (ptpIntf == null || epOut == null || epIn == null) {
+            sDiagLastErr = "sdio:noEp";
             return false;
         }
 
         UsbDeviceConnection conn = usbManager.openDevice(device);
         if (conn == null) return false;
         if (!conn.claimInterface(ptpIntf, true)) {
+            sDiagLastErr = "sdio:claimFail";
             conn.close();
             return false;
         }
@@ -599,6 +604,7 @@ public class UsbPtpCameraPlugin extends Plugin {
             // 1. OpenSession(1)
             PtpResult rOpen = ptpCommand(conn, epOut, epIn, PTP_OC_OPEN_SESSION, new int[]{1}, 3000);
             if (rOpen.responseCode != PTP_RC_OK && rOpen.responseCode != PTP_RC_SESSION_ALREADY_OPEN) {
+                sDiagLastErr = "sdio:open=0x" + Integer.toHexString(rOpen.responseCode);
                 conn.releaseInterface(ptpIntf);
                 conn.close();
                 return false;
@@ -608,6 +614,7 @@ public class UsbPtpCameraPlugin extends Plugin {
             PtpResult r1 = ptpCommand(conn, epOut, epIn, SONY_OC_SDIO_CONNECT, new int[]{1, 0, 0}, 3000);
             if (r1.responseCode != PTP_RC_OK) {
                 // Kemungkinan Sony sedang mode MTP (bukan PC Remote) -> fallback ke MtpDevice
+                sDiagLastErr = "sdio:r1=0x" + Integer.toHexString(r1.responseCode);
                 try { ptpCommand(conn, epOut, epIn, PTP_OC_CLOSE_SESSION, new int[]{}, 1000); } catch (Exception ignored) {}
                 conn.releaseInterface(ptpIntf);
                 conn.close();
@@ -615,18 +622,24 @@ public class UsbPtpCameraPlugin extends Plugin {
             }
             PtpResult r2 = ptpCommand(conn, epOut, epIn, SONY_OC_SDIO_CONNECT, new int[]{2, 0, 0}, 3000);
             if (r2.responseCode != PTP_RC_OK) {
+                sDiagLastErr = "sdio:r2=0x" + Integer.toHexString(r2.responseCode);
                 try { ptpCommand(conn, epOut, epIn, PTP_OC_CLOSE_SESSION, new int[]{}, 1000); } catch (Exception ignored) {}
                 conn.releaseInterface(ptpIntf);
                 conn.close();
                 return false;
             }
 
-            // 3. Sony SDIO_GetExtDeviceInfo (protocol version 200 / 0x00C8 untuk A7 III)
-            ptpCommand(conn, epOut, epIn, SONY_OC_SDIO_GET_EXT_DEVICE_INFO, new int[]{0x00C8}, 3000);
+            // 3. Sony SDIO_GetExtDeviceInfo (protocol version 200 / 0x00C8 untuk A7 III; jangan batalkan handshake bila gagal)
+            try {
+                ptpCommand(conn, epOut, epIn, SONY_OC_SDIO_GET_EXT_DEVICE_INFO, new int[]{0x00C8}, 3000);
+            } catch (Exception eExt) {
+                Log.w(TAG, "SDIO_GetExtDeviceInfo warning: " + eExt.getMessage());
+            }
 
             // 4. Sony SDIO_Connect Phase 3 (siap menerima event foto PC Remote)
             PtpResult r3 = ptpCommand(conn, epOut, epIn, SONY_OC_SDIO_CONNECT, new int[]{3, 0, 0}, 3000);
             if (r3.responseCode != PTP_RC_OK) {
+                sDiagLastErr = "sdio:r3=0x" + Integer.toHexString(r3.responseCode);
                 try { ptpCommand(conn, epOut, epIn, PTP_OC_CLOSE_SESSION, new int[]{}, 1000); } catch (Exception ignored) {}
                 conn.releaseInterface(ptpIntf);
                 conn.close();
@@ -671,6 +684,7 @@ public class UsbPtpCameraPlugin extends Plugin {
             startSonySdioEventLoop(conn, epOut, epIn, epInt);
             return true;
         } catch (Exception e) {
+            sDiagLastErr = "sdio:ex:" + (e.getMessage() != null ? e.getMessage() : "err");
             Log.w(TAG, "Sony SDIO PC Remote handshake gagal, fallback MTP: " + e.getMessage());
             try { conn.releaseInterface(ptpIntf); } catch (Exception ignored) {}
             try { conn.close(); } catch (Exception ignored) {}

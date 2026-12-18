@@ -155,6 +155,7 @@ public class UsbPtpCameraPlugin extends Plugin {
     private int sonyTxId = 1;
     private CancellationSignal eventCancelSignal;
     private final AtomicBoolean isMonitoring = new AtomicBoolean(false);
+    private final AtomicBoolean isConnecting = new AtomicBoolean(false);
     private final AtomicBoolean isSonySdioActive = new AtomicBoolean(false);
     private final ExecutorService transferExecutor = Executors.newFixedThreadPool(2);
     private PluginCall pendingConnectCall;
@@ -206,7 +207,7 @@ public class UsbPtpCameraPlugin extends Plugin {
                 return;
             }
         }
-        if (!isMonitoring.get()) {
+        if (!isMonitoring.get() && !isConnecting.get()) {
             UsbDevice cam = findConnectedCamera();
             if (cam != null) {
                 requestOrOpenCamera(cam, null);
@@ -244,7 +245,7 @@ public class UsbPtpCameraPlugin extends Plugin {
     @Override
     protected void handleOnResume() {
         super.handleOnResume();
-        if (!isMonitoring.get() && usbManager != null) {
+        if (!isMonitoring.get() && !isConnecting.get() && usbManager != null) {
             UsbDevice cam = findConnectedCamera();
             if (cam != null) {
                 requestOrOpenCamera(cam, null);
@@ -481,6 +482,16 @@ public class UsbPtpCameraPlugin extends Plugin {
     }
 
     private void requestOrOpenCamera(UsbDevice device, PluginCall call) {
+        if (isMonitoring.get() || isConnecting.get()) {
+            if (call != null) {
+                JSObject ret = new JSObject();
+                ret.put("connected", isMonitoring.get());
+                ret.put("connecting", isConnecting.get());
+                ret.put("model", sActiveModelName != null ? sActiveModelName : "");
+                call.resolve(ret);
+            }
+            return;
+        }
         if (usbManager.hasPermission(device)) {
             openAndMonitorCamera(device, call);
         } else {
@@ -496,8 +507,12 @@ public class UsbPtpCameraPlugin extends Plugin {
     }
 
     private void openAndMonitorCamera(final UsbDevice device, final PluginCall call) {
+        if (!isConnecting.compareAndSet(false, true)) {
+            return;
+        }
         closeCamera();
         if (isMassStorageOnly(device)) {
+            isConnecting.set(false);
             if (call != null) {
                 JSObject ret = new JSObject();
                 ret.put("connected", false);
@@ -508,6 +523,7 @@ public class UsbPtpCameraPlugin extends Plugin {
         }
 
         transferExecutor.execute(() -> {
+            try {
             // Untuk Sony Alpha (mis. A7 III), coba handshake SDIO PC Remote dulu
             if (device.getVendorId() == VENDOR_SONY) {
                 if (tryOpenSonySdioPcRemote(device, call)) {
@@ -560,6 +576,9 @@ public class UsbPtpCameraPlugin extends Plugin {
             if (call != null) call.resolve(payload);
 
             startZeroDelayEventLoop(mtp);
+            } finally {
+                isConnecting.set(false);
+            }
         });
     }
 

@@ -18,6 +18,23 @@ import android.mtp.MtpEvent;
 import android.mtp.MtpObjectInfo;
 import android.os.Build;
 import android.os.CancellationSignal;
+import android.content.ContentResolver;
+import android.content.ContentValues;
+import android.net.Uri;
+import android.os.Environment;
+import android.provider.MediaStore;
+import java.io.OutputStream;
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.Enumeration;
 import android.util.Base64;
 import android.util.Log;
 
@@ -28,6 +45,9 @@ import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -79,6 +99,9 @@ public class UsbPtpCameraPlugin extends Plugin {
     private static final int SONY_OC_SDIO_GET_EXT_DEVICE_INFO = 0x9202;
     private static final int SONY_OC_SDIO_SET_EXT_DEVICE_PROP_VALUE = 0x9205;
     private static final int SONY_OC_SDIO_GET_ALL_EXT_DEVICE_PROP_INFO = 0x9209;
+    private static final int SONY_OC_SDIO_CONTROL_DEVICE = 0x9207;
+    private static final int SONY_DPC_SHUTTER_HALF = 0xD2C1;
+    private static final int SONY_DPC_SHUTTER_FULL = 0xD2C2;
     private static final int SONY_DPC_STILL_IMAGE_SAVE_DEST = 0xD222; // 0x0011 = PC + Camera (SD Card)
     private static final int SONY_SAVE_DEST_PC_AND_CAMERA = 0x0011;
     private static final int SONY_EVENT_OBJECT_ADDED = 0xC201;
@@ -86,6 +109,17 @@ public class UsbPtpCameraPlugin extends Plugin {
 
     private static volatile boolean sKeepAliveLocked = false;
     private static volatile String sActiveModelName = "";
+    private static volatile UsbPtpCameraPlugin sInstance = null;
+
+    public static void forceDisconnectFromAppClose(Context ctx) {
+        sKeepAliveLocked = false;
+        sActiveModelName = "";
+        UsbPtpCameraPlugin inst = sInstance;
+        if (inst != null) {
+            try { inst.closeCamera(); } catch (Exception ignored) {}
+        }
+        CameraKeepAliveService.stop(ctx);
+    }
 
     private UsbManager usbManager;
     private MtpDevice activeMtpDevice;
@@ -131,17 +165,66 @@ public class UsbPtpCameraPlugin extends Plugin {
         }
     };
 
+    public static void handleIntentFromActivity(Intent intent) {
+        UsbPtpCameraPlugin inst = sInstance;
+        if (inst != null && intent != null) {
+            inst.handleUsbIntent(intent);
+        }
+    }
+
+    private void handleUsbIntent(Intent intent) {
+        if (intent == null || usbManager == null) return;
+        String action = intent.getAction();
+        if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(action)) {
+            UsbDevice device = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
+            if (device != null && isSupportedCamera(device)) {
+                requestOrOpenCamera(device, null);
+                return;
+            }
+        }
+        if (!isMonitoring.get()) {
+            UsbDevice cam = findConnectedCamera();
+            if (cam != null) {
+                requestOrOpenCamera(cam, null);
+            }
+        }
+    }
+
     @Override
     public void load() {
+        sInstance = this;
         usbManager = (UsbManager) getContext().getSystemService(Context.USB_SERVICE);
-        IntentFilter filter = new IntentFilter();
-        filter.addAction(ACTION_USB_PERMISSION);
-        filter.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED);
-        filter.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
+        IntentFilter permFilter = new IntentFilter(ACTION_USB_PERMISSION);
+        IntentFilter sysFilter = new IntentFilter();
+        sysFilter.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED);
+        sysFilter.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            getContext().registerReceiver(usbReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            // Permission broadcast internal -> NOT_EXPORTED; system USB attach/detach -> EXPORTED
+            getContext().registerReceiver(usbReceiver, permFilter, Context.RECEIVER_NOT_EXPORTED);
+            getContext().registerReceiver(usbReceiver, sysFilter, Context.RECEIVER_EXPORTED);
         } else {
-            getContext().registerReceiver(usbReceiver, filter);
+            getContext().registerReceiver(usbReceiver, permFilter);
+            getContext().registerReceiver(usbReceiver, sysFilter);
+        }
+        if (getActivity() != null) {
+            handleUsbIntent(getActivity().getIntent());
+        }
+    }
+
+    @Override
+    protected void handleOnNewIntent(Intent intent) {
+        super.handleOnNewIntent(intent);
+        handleUsbIntent(intent);
+    }
+
+    @Override
+    protected void handleOnResume() {
+        super.handleOnResume();
+        if (!isMonitoring.get() && usbManager != null) {
+            UsbDevice cam = findConnectedCamera();
+            if (cam != null) {
+                requestOrOpenCamera(cam, null);
+            }
         }
     }
 
@@ -176,11 +259,171 @@ public class UsbPtpCameraPlugin extends Plugin {
     public void disconnectCamera(PluginCall call) {
         sKeepAliveLocked = false;
         sActiveModelName = "";
+        CameraKeepAliveService.stop(getContext());
         closeCamera();
         JSObject detached = new JSObject();
         detached.put("manual", true);
         notifyListeners("onCameraDisconnected", detached);
         call.resolve();
+    }
+
+    @PluginMethod
+    public void saveImageToGallery(PluginCall call) {
+        String b64 = call.getString("base64", "");
+        String filename = call.getString("filename", "LensaLink_QR_" + System.currentTimeMillis() + ".png");
+        String mimeType = call.getString("mimeType", "image/png");
+        if (b64 == null || b64.isEmpty()) {
+            call.reject("Data gambar kosong.");
+            return;
+        }
+        try {
+            int commaIdx = b64.indexOf(',');
+            if (commaIdx >= 0) b64 = b64.substring(commaIdx + 1);
+            byte[] bytes = Base64.decode(b64, Base64.DEFAULT);
+            if (bytes == null || bytes.length == 0) {
+                call.reject("Gagal membaca data gambar.");
+                return;
+            }
+
+            ContentResolver resolver = getContext().getContentResolver();
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.Images.Media.DISPLAY_NAME, filename);
+            values.put(MediaStore.Images.Media.MIME_TYPE, mimeType);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                values.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/LensaLink Pro");
+                values.put(MediaStore.Images.Media.IS_PENDING, 1);
+            }
+
+            Uri uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+            if (uri == null) {
+                call.reject("Tidak dapat membuat file di Galeri HP.");
+                return;
+            }
+
+            try (OutputStream os = resolver.openOutputStream(uri)) {
+                if (os == null) {
+                    call.reject("Tidak dapat menulis file ke Galeri HP.");
+                    return;
+                }
+                os.write(bytes);
+                os.flush();
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                values.clear();
+                values.put(MediaStore.Images.Media.IS_PENDING, 0);
+                resolver.update(uri, values, null, null);
+            }
+
+            JSObject ret = new JSObject();
+            ret.put("saved", true);
+            ret.put("uri", uri.toString());
+            call.resolve(ret);
+        } catch (Exception e) {
+            Log.e(TAG, "saveImageToGallery error", e);
+            call.reject("Gagal menyimpan ke Galeri HP: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void ackPhoto(PluginCall call) {
+        String id = call.getString("id", "");
+        if (id != null && !id.isEmpty()) {
+            File dir = getPendingDir();
+            File[] files = dir.listFiles();
+            if (files != null) {
+                for (File f : files) {
+                    if (f.getName().startsWith(id + "__")) {
+                        //noinspection ResultOfMethodCallIgnored
+                        f.delete();
+                    }
+                }
+            }
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void flushPendingPhotos(PluginCall call) {
+        transferExecutor.execute(() -> {
+            int sent = 0;
+            try {
+                File dir = getPendingDir();
+                File[] files = dir.listFiles();
+                if (files != null && files.length > 0) {
+                    Arrays.sort(files, (a, b) -> Long.compare(a.lastModified(), b.lastModified()));
+                    for (File f : files) {
+                        if (!f.isFile() || f.length() <= 0) continue;
+                        String rawName = f.getName();
+                        int sep = rawName.indexOf("__");
+                        String ptpId = sep > 0 ? rawName.substring(0, sep) : rawName;
+                        String origName = sep > 0 ? rawName.substring(sep + 2) : rawName;
+                        byte[] bytes = readFileBytes(f);
+                        if (bytes == null || bytes.length == 0) continue;
+                        String b64 = Base64.encodeToString(bytes, Base64.NO_WRAP);
+                        JSObject photoEvent = new JSObject();
+                        photoEvent.put("ptpId", ptpId);
+                        photoEvent.put("filename", origName);
+                        photoEvent.put("mimeType", "image/jpeg");
+                        photoEvent.put("sizeBytes", bytes.length);
+                        photoEvent.put("base64", b64);
+                        notifyListeners("onPhotoReceived", photoEvent);
+                        sent++;
+                    }
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "flushPendingPhotos error: " + e.getMessage());
+            }
+            JSObject ret = new JSObject();
+            ret.put("flushed", sent);
+            call.resolve(ret);
+        });
+    }
+
+    private File getPendingDir() {
+        File dir = new File(getContext().getCacheDir(), "pending_ptp");
+        if (!dir.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
+        }
+        return dir;
+    }
+
+    private byte[] readFileBytes(File f) {
+        try (FileInputStream fis = new FileInputStream(f); ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = fis.read(buf)) > 0) bos.write(buf, 0, n);
+            return bos.toByteArray();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private void emitPhotoSafely(String filename, byte[] bytes) {
+        if (bytes == null || bytes.length == 0) return;
+        String safeName = (filename != null && !filename.trim().isEmpty())
+                ? filename.replaceAll("[^a-zA-Z0-9._-]", "_")
+                : ("IMG_" + System.currentTimeMillis() + ".jpg");
+        String ptpId = "ptp_" + System.currentTimeMillis() + "_" + Math.abs(safeName.hashCode());
+        // Simpan ke cache sementara agar tidak hilang jika WebView sempat tertidur saat layar mati
+        try {
+            File out = new File(getPendingDir(), ptpId + "__" + safeName);
+            try (FileOutputStream fos = new FileOutputStream(out)) {
+                fos.write(bytes);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Gagal menulis cache pending photo: " + e.getMessage());
+        }
+
+        String b64 = Base64.encodeToString(bytes, Base64.NO_WRAP);
+        JSObject photoEvent = new JSObject();
+        photoEvent.put("ptpId", ptpId);
+        photoEvent.put("filename", safeName);
+        photoEvent.put("mimeType", "image/jpeg");
+        photoEvent.put("sizeBytes", bytes.length);
+        photoEvent.put("base64", b64);
+        notifyListeners("onPhotoReceived", photoEvent);
     }
 
     private UsbDevice findConnectedCamera() {
@@ -278,6 +521,7 @@ public class UsbPtpCameraPlugin extends Plugin {
 
             sKeepAliveLocked = true;
             sActiveModelName = modelName.trim();
+            CameraKeepAliveService.start(getContext(), sActiveModelName);
             JSObject payload = new JSObject();
             payload.put("connected", true);
             payload.put("locked", true);
@@ -387,6 +631,7 @@ public class UsbPtpCameraPlugin extends Plugin {
 
             sKeepAliveLocked = true;
             sActiveModelName = modelName.trim();
+            CameraKeepAliveService.start(getContext(), sActiveModelName);
             JSObject payload = new JSObject();
             payload.put("connected", true);
             payload.put("locked", true);
@@ -489,13 +734,7 @@ public class UsbPtpCameraPlugin extends Plugin {
                     return;
                 }
 
-                String b64 = Base64.encodeToString(objRes.data, Base64.NO_WRAP);
-                JSObject photoEvent = new JSObject();
-                photoEvent.put("filename", filename);
-                photoEvent.put("mimeType", "image/jpeg");
-                photoEvent.put("sizeBytes", objRes.data.length);
-                photoEvent.put("base64", b64);
-                notifyListeners("onPhotoReceived", photoEvent);
+                emitPhotoSafely(filename, objRes.data);
             } catch (Exception e) {
                 Log.e(TAG, "Gagal menarik foto dari Sony SDIO PC Remote", e);
             }
@@ -669,16 +908,50 @@ public class UsbPtpCameraPlugin extends Plugin {
             byte[] bytes = mtp.getObject(handle, size);
             if (bytes == null || bytes.length == 0) return;
 
-            String b64 = Base64.encodeToString(bytes, Base64.NO_WRAP);
-            JSObject photoEvent = new JSObject();
-            photoEvent.put("filename", name);
-            photoEvent.put("mimeType", "image/jpeg");
-            photoEvent.put("sizeBytes", bytes.length);
-            photoEvent.put("base64", b64);
-            notifyListeners("onPhotoReceived", photoEvent);
+            emitPhotoSafely(name, bytes);
         } catch (Exception e) {
             Log.e(TAG, "Gagal menarik foto dari kamera PTP", e);
         }
+    }
+
+
+    @PluginMethod
+    public void capturePhoto(PluginCall call) {
+        if (!isSonySdioActive.get() || activeConnection == null || sonyEpOut == null || sonyEpIn == null) {
+            call.reject("Kamera USB belum siap untuk shutter jarak jauh.");
+            return;
+        }
+        transferExecutor.execute(() -> {
+            try {
+                byte[] press = new byte[]{0x02, 0x00};
+                byte[] release = new byte[]{0x01, 0x00};
+                synchronized (activeConnection) {
+                    // Half-press S1 (autofokus)
+                    ptpCommandWithData(activeConnection, sonyEpOut, sonyEpIn,
+                            SONY_OC_SDIO_CONTROL_DEVICE, new int[]{SONY_DPC_SHUTTER_HALF}, press, 2500);
+                }
+                Thread.sleep(160);
+                synchronized (activeConnection) {
+                    // Full-press S2 (jepret)
+                    ptpCommandWithData(activeConnection, sonyEpOut, sonyEpIn,
+                            SONY_OC_SDIO_CONTROL_DEVICE, new int[]{SONY_DPC_SHUTTER_FULL}, press, 3000);
+                }
+                Thread.sleep(120);
+                synchronized (activeConnection) {
+                    // Lepas S2 lalu S1
+                    ptpCommandWithData(activeConnection, sonyEpOut, sonyEpIn,
+                            SONY_OC_SDIO_CONTROL_DEVICE, new int[]{SONY_DPC_SHUTTER_FULL}, release, 2000);
+                    ptpCommandWithData(activeConnection, sonyEpOut, sonyEpIn,
+                            SONY_OC_SDIO_CONTROL_DEVICE, new int[]{SONY_DPC_SHUTTER_HALF}, release, 2000);
+                }
+                JSObject ret = new JSObject();
+                ret.put("triggered", true);
+                call.resolve(ret);
+            } catch (Exception e) {
+                Log.e(TAG, "Gagal memicu shutter USB", e);
+                call.reject("Gagal memicu shutter kamera USB: " + e.getMessage());
+            }
+        });
     }
 
     private void closeCamera() {
@@ -713,12 +986,342 @@ public class UsbPtpCameraPlugin extends Plugin {
         sonyEpInt = null;
     }
 
+
+    // =========================================================================
+    // EMBEDDED LIVE TV HTTP SERVER (PORT 8080, LOCAL WI-FI / HOTSPOT)
+    // =========================================================================
+    private static final int DEFAULT_TV_PORT = 8080;
+    private static volatile ServerSocket sTvServerSocket = null;
+    private static volatile Thread sTvServerThread = null;
+    private static volatile boolean sTvServerRunning = false;
+    private static volatile int sTvServerPort = DEFAULT_TV_PORT;
+
+    private static volatile byte[] sTvPhotoBytes = null;
+    private static volatile String sTvPhotoMime = "image/jpeg";
+    private static volatile String sTvPhotoId = "";
+    private static volatile String sTvPhotoName = "";
+    private static volatile String sTvProjectName = "LensaLink Pro";
+    private static volatile String sTvFolderUrl = "";
+    private static volatile byte[] sTvQrBytes = null;
+    private static volatile byte[] sTvLogoBytes = null;
+
+    private static byte[] decodeDataUrl(String raw) {
+        if (raw == null || raw.isEmpty()) return null;
+        try {
+            int comma = raw.indexOf(',');
+            String b64 = (comma >= 0) ? raw.substring(comma + 1) : raw;
+            return Base64.decode(b64, Base64.DEFAULT);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static String detectMimeFromDataUrl(String raw) {
+        if (raw == null) return "image/jpeg";
+        if (raw.startsWith("data:image/png")) return "image/png";
+        if (raw.startsWith("data:image/webp")) return "image/webp";
+        return "image/jpeg";
+    }
+
+    private static String jsonEscape(String s) {
+        if (s == null) return "";
+        return s.replace("\\", "\\\\")
+                .replace("\"", "\\\"")
+                .replace("\n", "\\n")
+                .replace("\r", "\\r");
+    }
+
+    private static String findLocalIpAddress() {
+        String fallback = null;
+        try {
+            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            for (NetworkInterface nif : Collections.list(ifaces)) {
+                if (!nif.isUp() || nif.isLoopback()) continue;
+                String name = nif.getName() != null ? nif.getName().toLowerCase() : "";
+                boolean preferred = name.startsWith("wlan") || name.startsWith("ap")
+                        || name.startsWith("swlan") || name.startsWith("softap")
+                        || name.startsWith("tether") || name.startsWith("rndis")
+                        || name.startsWith("eth");
+                for (InetAddress addr : Collections.list(nif.getInetAddresses())) {
+                    if (addr.isLoopbackAddress() || !(addr instanceof Inet4Address)) continue;
+                    String ip = addr.getHostAddress();
+                    if (ip == null || ip.startsWith("169.254.") || ip.startsWith("127.")) continue;
+                    if (preferred) return ip;
+                    if (fallback == null) fallback = ip;
+                }
+            }
+        } catch (Exception ignored) {}
+        return fallback != null ? fallback : "";
+    }
+
+    private static String buildTvHtml() {
+        return "<!DOCTYPE html><html lang=\"id\"><head><meta charset=\"UTF-8\">"
+            + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+            + "<title>LensaLink Pro — Live TV Display</title>"
+            + "<style>"
+            + "*{box-sizing:border-box;margin:0;padding:0;user-select:none}"
+            + "html,body{width:100%;height:100%;background:#000;color:#fff;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;overflow:hidden}"
+            + "#stage{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#000}"
+            + "#photo{max-width:100vw;max-height:100vh;width:auto;height:auto;object-fit:contain;display:none;transition:opacity .25s ease}"
+            + "#empty{text-align:center;padding:24px;color:#d1d5db}"
+            + "#empty .brand{color:#fff;font-size:28px;font-weight:800;letter-spacing:.5px;margin-bottom:8px}"
+            + "#empty .sub{font-size:15px;color:#9ca3af}"
+            + "#empty .badge{display:inline-block;margin-bottom:14px;padding:6px 14px;border-radius:999px;background:#800000;color:#fff;font-size:12px;font-weight:700;letter-spacing:1.5px;text-transform:uppercase}"
+            + "#qrCard{position:fixed;right:20px;bottom:20px;width:190px;background:rgba(12,12,14,.92);border:2px solid #800000;border-radius:16px;padding:8px 10px 10px;box-shadow:0 12px 32px rgba(0,0,0,.6);display:none;cursor:grab;z-index:20;touch-action:none}"
+            + "#qrCard:active{cursor:grabbing}"
+            + "#qrHead{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;color:#e5e7eb;font-size:9px;font-weight:800;letter-spacing:.6px}"
+            + "#qrHead .btns{display:flex;gap:4px}"
+            + "#qrHead button{width:20px;height:20px;border-radius:999px;border:1px solid #4b5563;background:#1f2937;color:#fff;font-size:13px;font-weight:700;line-height:1;cursor:pointer;display:flex;align-items:center;justify-content:center}"
+            + "#qrWrap{background:#fff;border-radius:10px;padding:6px;display:flex;align-items:center;justify-content:center;position:relative}"
+            + "#qrImg{width:100%;height:auto;display:block;border-radius:6px}"
+            + "#qrFoot{margin-top:6px;text-align:center;color:#fca5a5;font-size:10px;font-weight:800;letter-spacing:.8px}"
+            + "</style></head><body>"
+            + "<div id=\"stage\">"
+            + "<img id=\"photo\" alt=\"Live Photo\" />"
+            + "<div id=\"empty\"><div class=\"badge\">LIVE TV DISPLAY</div><div class=\"brand\" id=\"projTitle\">LensaLink Pro</div><div class=\"sub\">Menunggu foto pertama masuk dari kamera...</div></div>"
+            + "</div>"
+            + "<div id=\"qrCard\">"
+            + "<div id=\"qrHead\"><span>GESER / UKURAN</span><div class=\"btns\"><button id=\"qrMinus\" type=\"button\">-</button><button id=\"qrPlus\" type=\"button\">+</button></div></div>"
+            + "<div id=\"qrWrap\"><img id=\"qrImg\" alt=\"QR Download\" /></div>"
+            + "<div id=\"qrFoot\">SCAN DOWNLOAD FOTO</div>"
+            + "</div>"
+            + "<script>"
+            + "var lastId='';var lastHasQr=false;var qrScale=190;"
+            + "var card=document.getElementById('qrCard');var photo=document.getElementById('photo');var empty=document.getElementById('empty');"
+            + "var qrImg=document.getElementById('qrImg');var projTitle=document.getElementById('projTitle');"
+            + "document.getElementById('qrMinus').onclick=function(e){e.stopPropagation();qrScale=Math.max(120,qrScale-24);card.style.width=qrScale+'px';};"
+            + "document.getElementById('qrPlus').onclick=function(e){e.stopPropagation();qrScale=Math.min(420,qrScale+24);card.style.width=qrScale+'px';};"
+            + "var dragging=false,ox=0,oy=0;"
+            + "card.addEventListener('pointerdown',function(e){if(e.target.tagName==='BUTTON')return;dragging=true;var r=card.getBoundingClientRect();ox=e.clientX-r.left;oy=e.clientY-r.top;card.setPointerCapture(e.pointerId);});"
+            + "card.addEventListener('pointermove',function(e){if(!dragging)return;var x=Math.max(8,Math.min(window.innerWidth-card.offsetWidth-8,e.clientX-ox));var y=Math.max(8,Math.min(window.innerHeight-card.offsetHeight-8,e.clientY-oy));card.style.left=x+'px';card.style.top=y+'px';card.style.right='auto';card.style.bottom='auto';});"
+            + "card.addEventListener('pointerup',function(){dragging=false;});"
+            + "function poll(){fetch('/state.json?t='+Date.now(),{cache:'no-store'}).then(function(r){return r.json();}).then(function(s){"
+            + "if(s.projectName){projTitle.textContent=s.projectName;document.title=s.projectName+' — LensaLink Live TV';}"
+            + "if(s.hasPhoto&&s.photoId&&s.photoId!==lastId){lastId=s.photoId;var img=new Image();img.onload=function(){photo.src=img.src;photo.style.display='block';empty.style.display='none';};img.src='/latest.jpg?v='+encodeURIComponent(s.photoId);}"
+            + "else if(!s.hasPhoto){photo.style.display='none';empty.style.display='block';lastId='';}"
+            + "if(s.hasQr){if(!lastHasQr||s.qrVersion){qrImg.src='/qr.png?v='+encodeURIComponent(s.qrVersion||'1');}card.style.display='block';lastHasQr=true;}"
+            + "else{card.style.display='none';lastHasQr=false;}"
+            + "}).catch(function(){});}"
+            + "poll();setInterval(poll,1000);"
+            + "</script></body></html>";
+    }
+
+    private static volatile String sTvQrVersion = "1";
+
+    private static void writeHttpResponse(OutputStream out, String status, String contentType, byte[] body) {
+        try {
+            if (body == null) body = new byte[0];
+            String headers = "HTTP/1.1 " + status + "\r\n"
+                    + "Content-Type: " + contentType + "\r\n"
+                    + "Content-Length: " + body.length + "\r\n"
+                    + "Cache-Control: no-store, no-cache, must-revalidate\r\n"
+                    + "Access-Control-Allow-Origin: *\r\n"
+                    + "Connection: close\r\n\r\n";
+            out.write(headers.getBytes(StandardCharsets.UTF_8));
+            if (body.length > 0) out.write(body);
+            out.flush();
+        } catch (Exception ignored) {}
+    }
+
+    private static void handleHttpClient(Socket socket) {
+        try {
+            socket.setSoTimeout(5000);
+            InputStream in = socket.getInputStream();
+            OutputStream out = socket.getOutputStream();
+            BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
+            String reqLine = reader.readLine();
+            if (reqLine == null || reqLine.isEmpty()) return;
+            String[] parts = reqLine.split(" ");
+            String fullPath = parts.length >= 2 ? parts[1] : "/";
+            int q = fullPath.indexOf('?');
+            String path = q >= 0 ? fullPath.substring(0, q) : fullPath;
+
+            if ("/state.json".equals(path)) {
+                String json = "{"
+                        + "\"photoId\":\"" + jsonEscape(sTvPhotoId) + "\","
+                        + "\"photoName\":\"" + jsonEscape(sTvPhotoName) + "\","
+                        + "\"projectName\":\"" + jsonEscape(sTvProjectName) + "\","
+                        + "\"folderUrl\":\"" + jsonEscape(sTvFolderUrl) + "\","
+                        + "\"qrVersion\":\"" + jsonEscape(sTvQrVersion) + "\","
+                        + "\"hasPhoto\":" + (sTvPhotoBytes != null && sTvPhotoBytes.length > 0) + ","
+                        + "\"hasQr\":" + (sTvQrBytes != null && sTvQrBytes.length > 0)
+                        + "}";
+                writeHttpResponse(out, "200 OK", "application/json; charset=utf-8", json.getBytes(StandardCharsets.UTF_8));
+            } else if ("/latest.jpg".equals(path)) {
+                byte[] b = sTvPhotoBytes;
+                if (b != null && b.length > 0) {
+                    writeHttpResponse(out, "200 OK", sTvPhotoMime, b);
+                } else {
+                    writeHttpResponse(out, "404 Not Found", "text/plain", new byte[0]);
+                }
+            } else if ("/qr.png".equals(path)) {
+                byte[] b = sTvQrBytes;
+                if (b != null && b.length > 0) {
+                    writeHttpResponse(out, "200 OK", "image/png", b);
+                } else {
+                    writeHttpResponse(out, "404 Not Found", "text/plain", new byte[0]);
+                }
+            } else if ("/logo.png".equals(path)) {
+                byte[] b = sTvLogoBytes;
+                if (b != null && b.length > 0) {
+                    writeHttpResponse(out, "200 OK", "image/png", b);
+                } else {
+                    writeHttpResponse(out, "404 Not Found", "text/plain", new byte[0]);
+                }
+            } else {
+                byte[] html = buildTvHtml().getBytes(StandardCharsets.UTF_8);
+                writeHttpResponse(out, "200 OK", "text/html; charset=utf-8", html);
+            }
+        } catch (Exception ignored) {
+        } finally {
+            try { socket.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    private synchronized void startTvHttpServer(int port) throws Exception {
+        if (sTvServerRunning && sTvServerSocket != null && !sTvServerSocket.isClosed() && sTvServerPort == port) {
+            return;
+        }
+        stopTvHttpServer();
+        sTvServerPort = port;
+        ServerSocket ss = new ServerSocket();
+        ss.setReuseAddress(true);
+        ss.bind(new java.net.InetSocketAddress("0.0.0.0", port));
+        sTvServerSocket = ss;
+        sTvServerRunning = true;
+        sTvServerThread = new Thread(() -> {
+            while (sTvServerRunning && !ss.isClosed()) {
+                try {
+                    Socket client = ss.accept();
+                    new Thread(() -> handleHttpClient(client), "LensaLink-TV-Client").start();
+                } catch (Exception e) {
+                    if (!sTvServerRunning) break;
+                }
+            }
+        }, "LensaLink-TV-Server");
+        sTvServerThread.setDaemon(true);
+        sTvServerThread.start();
+    }
+
+    private synchronized void stopTvHttpServer() {
+        sTvServerRunning = false;
+        if (sTvServerSocket != null) {
+            try { sTvServerSocket.close(); } catch (Exception ignored) {}
+            sTvServerSocket = null;
+        }
+        if (sTvServerThread != null) {
+            sTvServerThread.interrupt();
+            sTvServerThread = null;
+        }
+    }
+
+    @PluginMethod
+    public void getLocalIp(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("ip", findLocalIpAddress());
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void startTvServer(PluginCall call) {
+        int port = call.getInt("port", DEFAULT_TV_PORT);
+        if (call.hasOption("projectName")) sTvProjectName = call.getString("projectName", "LensaLink Pro");
+        if (call.hasOption("folderUrl")) sTvFolderUrl = call.getString("folderUrl", "");
+        if (call.hasOption("qrBase64")) {
+            byte[] qr = decodeDataUrl(call.getString("qrBase64"));
+            if (qr != null && qr.length > 0) {
+                sTvQrBytes = qr;
+                sTvQrVersion = String.valueOf(System.currentTimeMillis());
+            }
+        }
+        if (call.hasOption("photoBase64")) {
+            String raw = call.getString("photoBase64");
+            byte[] pb = decodeDataUrl(raw);
+            if (pb != null && pb.length > 0) {
+                sTvPhotoBytes = pb;
+                sTvPhotoMime = detectMimeFromDataUrl(raw);
+                sTvPhotoId = call.getString("photoId", String.valueOf(System.currentTimeMillis()));
+                sTvPhotoName = call.getString("photoName", "");
+            }
+        }
+        try {
+            startTvHttpServer(port);
+            String ip = findLocalIpAddress();
+            JSObject ret = new JSObject();
+            ret.put("running", true);
+            ret.put("ip", ip);
+            ret.put("port", port);
+            ret.put("url", ip.isEmpty() ? "" : ("http://" + ip + ":" + port));
+            call.resolve(ret);
+        } catch (Exception e) {
+            Log.e(TAG, "Gagal menjalankan TV HTTP server", e);
+            call.reject("Gagal menjalankan server Layar TV: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void stopTvServer(PluginCall call) {
+        stopTvHttpServer();
+        JSObject ret = new JSObject();
+        ret.put("running", false);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void updateTvState(PluginCall call) {
+        if (call.hasOption("projectName")) {
+            sTvProjectName = call.getString("projectName", "LensaLink Pro");
+        }
+        if (call.hasOption("folderUrl")) {
+            sTvFolderUrl = call.getString("folderUrl", "");
+        }
+        if (call.hasOption("clearPhoto") && Boolean.TRUE.equals(call.getBoolean("clearPhoto", false))) {
+            sTvPhotoBytes = null;
+            sTvPhotoId = "";
+            sTvPhotoName = "";
+        }
+        if (call.hasOption("photoBase64")) {
+            String raw = call.getString("photoBase64");
+            if (raw != null && !raw.isEmpty()) {
+                byte[] pb = decodeDataUrl(raw);
+                if (pb != null && pb.length > 0) {
+                    sTvPhotoBytes = pb;
+                    sTvPhotoMime = detectMimeFromDataUrl(raw);
+                    sTvPhotoId = call.getString("photoId", String.valueOf(System.currentTimeMillis()));
+                    sTvPhotoName = call.getString("photoName", "");
+                }
+            }
+        }
+        if (call.hasOption("qrBase64")) {
+            String qrRaw = call.getString("qrBase64");
+            if (qrRaw == null || qrRaw.isEmpty()) {
+                sTvQrBytes = null;
+            } else {
+                byte[] qr = decodeDataUrl(qrRaw);
+                if (qr != null && qr.length > 0) {
+                    sTvQrBytes = qr;
+                    sTvQrVersion = String.valueOf(System.currentTimeMillis());
+                }
+            }
+        }
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        ret.put("running", sTvServerRunning);
+        call.resolve(ret);
+    }
+
     @Override
     protected void handleOnDestroy() {
         try { getContext().unregisterReceiver(usbReceiver); } catch (Exception ignored) {}
-        if (!sKeepAliveLocked) {
+        boolean appClosing = (getActivity() == null || getActivity().isFinishing());
+        if (appClosing || !sKeepAliveLocked) {
+            sKeepAliveLocked = false;
+            sActiveModelName = "";
+            CameraKeepAliveService.stop(getContext());
+            stopTvHttpServer();
             closeCamera();
             transferExecutor.shutdownNow();
+            if (sInstance == this) sInstance = null;
         }
         super.handleOnDestroy();
     }

@@ -139,12 +139,15 @@
     ::-webkit-scrollbar-thumb { background: #33333A; border-radius: 99px; }
 
     #qrPreviewBox img, #qrPreviewBox canvas,
-    #monitorQrBox img, #monitorQrBox canvas {
-      width: 92px !important;
-      height: 92px !important;
+    #monitorQrBox img, #monitorQrBox canvas,
+    #fullscreenQrBox img, #fullscreenQrBox canvas,
+    #photoFsQrBox img, #photoFsQrBox canvas {
+      width: 100% !important;
+      height: 100% !important;
+      display: block;
       border-radius: 8px;
       background: #fff;
-      padding: 4px;
+      padding: 0;
     }
 
     @keyframes slideUp {
@@ -624,7 +627,15 @@
       render();
 
       let detected = null;
+      const nativePtpForIp = getNativePtpPlugin();
+      if (nativePtpForIp && typeof nativePtpForIp.getLocalIp === 'function') {
+        try {
+          const res = await nativePtpForIp.getLocalIp();
+          if (res && res.ip && !res.ip.startsWith('127.')) detected = res.ip;
+        } catch (e) {}
+      }
       // Attempt WebRTC local ICE candidate inspection (works on Android WebView / Chrome LAN)
+      if (!detected)
       try {
         if (window.RTCPeerConnection) {
           detected = await new Promise((resolve) => {
@@ -1443,7 +1454,7 @@ ${base64}
           </div>
 
           <div class="flex items-center gap-3.5">
-            <div id="qrPreviewBox" class="w-28 h-28 rounded-xl sub-box flex flex-col items-center justify-center text-center p-2 shrink-0">
+            <div id="qrPreviewBox" class="w-28 h-28 rounded-xl bg-white border border-[#E2E5EC] flex flex-col items-center justify-center text-center p-1.5 shrink-0">
               ${hasFolder ? '' : `
                 <span class="text-xs font-bold text-zinc-400">QR Code</span>
                 <span class="text-[11px] text-zinc-500 mt-1">Nonaktif</span>
@@ -2035,9 +2046,9 @@ ${base64}
 
               ${driveReady ? `
                 <div class="sub-box p-5 flex items-center justify-center">
-                  <div id="monitorQrBox" class="w-44 h-44 rounded-2xl bg-white p-2 shadow-sm border border-[#E2E5EC] flex items-center justify-center"></div>
+                  <div id="monitorQrBox" class="w-52 h-52 rounded-2xl bg-white p-2.5 shadow-sm border border-[#E2E5EC] flex items-center justify-center"></div>
                 </div>
-                <button data-action="open-qr-fullscreen" class="w-full py-3 rounded-xl bg-[#FF7A00] hover:bg-[#EA6A00] text-white text-xs font-bold transition-colors">
+                <button data-action="open-qr-fullscreen" class="w-full py-3 rounded-xl bg-[#800000] hover:bg-[#660000] text-white text-xs font-bold transition-colors">
                   Perbesar Barcode (Layar Penuh)
                 </button>
               ` : `
@@ -2083,10 +2094,10 @@ ${base64}
               <div class="flex items-center gap-1.5 text-xs font-bold tracking-wide min-w-0">
                 <span class="text-zinc-400 uppercase shrink-0">LAYAR TV</span>
                 <span class="text-zinc-400">|</span>
-                <span class="${proj.tvDisplayEnabled ? 'text-[#FF7A00]' : 'text-zinc-400'} truncate">${proj.tvDisplayEnabled ? escapeHtml(tvUrl) : 'Nonaktif'}</span>
+                <span class="${proj.tvDisplayEnabled ? 'text-[#800000]' : 'text-zinc-400'}">${proj.tvDisplayEnabled ? 'Aktif' : 'Nonaktif'}</span>
               </div>
               <div class="flex items-center gap-2.5 shrink-0">
-                <span class="w-2.5 h-2.5 rounded-full ${proj.tvDisplayEnabled ? 'bg-[#FF7A00]' : 'border border-zinc-400'}"></span>
+                <span class="w-2.5 h-2.5 rounded-full ${proj.tvDisplayEnabled ? 'bg-[#800000]' : 'border border-zinc-400'}"></span>
                 <button data-collapse="tv" class="text-zinc-500 p-0.5" aria-label="Toggle Layar TV">
                   <i data-lucide="${col.tv ? 'plus' : 'minus'}" class="w-4 h-4"></i>
                 </button>
@@ -2107,16 +2118,17 @@ ${base64}
               ${proj.tvDisplayEnabled ? `
                 <div class="rounded-2xl p-3.5 space-y-2.5" style="background-color:rgba(128,0,0,0.05); border:1px solid rgba(128,0,0,0.25);">
                   <p class="text-[11px] font-medium" style="color:#4B5563;">Ketik alamat ini di Browser Smart TV / Laptop:</p>
-                  <div class="flex items-center justify-between gap-2">
-                    <span class="font-mono text-sm font-extrabold truncate" style="color:#800000;">${escapeHtml(tvUrl)}</span>
-                    <div class="flex items-center gap-1.5 shrink-0">
-                      <button data-action="copy-tv-url" class="px-3.5 py-2 rounded-xl bg-[#FF7A00] text-white text-xs font-bold">Salin</button>
-                      <button data-action="detect-local-ip" class="p-2 rounded-xl border border-[#FF7A00]/45 text-[#FF8C1A]" aria-label="Segarkan IP">
-                        <i data-lucide="refresh-cw" class="w-4 h-4 ${state.camera.detectingIp ? 'animate-spin' : ''}"></i>
-                      </button>
-                    </div>
+                  <div class="rounded-xl bg-white px-3 py-2.5 border border-[#800000]/20">
+                    <span class="block font-mono text-[15px] font-extrabold select-all break-all leading-snug" style="color:#800000;">${escapeHtml(tvUrl)}</span>
                   </div>
-                  <p class="text-[11px]" style="color:#6B7280;">Pastikan TV / Laptop dan HP terhubung dengan jaringan Wi-Fi yang sama.</p>
+                  <div class="flex items-center gap-2">
+                    <button data-action="copy-tv-url" class="flex-1 py-2.5 px-3.5 rounded-xl bg-[#800000] hover:bg-[#660000] text-white text-xs font-bold transition">Salin Alamat</button>
+                    <button data-action="detect-ip" class="py-2.5 px-3 rounded-xl bg-white border border-[#800000]/35 text-[#800000] text-xs font-bold flex items-center gap-1.5" aria-label="Segarkan IP">
+                      <i data-lucide="refresh-cw" class="w-3.5 h-3.5 ${state.camera.detectingIp ? 'animate-spin' : ''}"></i>
+                      <span>Segarkan IP</span>
+                    </button>
+                  </div>
+                  <p class="text-[11px] leading-relaxed" style="color:#6B7280;">Pastikan TV / Laptop dan HP terhubung di jaringan Wi-Fi atau Hotspot yang sama.</p>
                 </div>
               ` : ''}
             `}
@@ -2547,7 +2559,7 @@ ${base64}
               ? `<img src="${latest.processedUrl}" alt="TV Display" class="w-full h-full object-contain" />`
               : `<p class="text-xs text-zinc-400 px-4 text-center">Menunggu foto pertama masuk untuk ditampilkan di layar TV...</p>`}
           </div>
-          <p class="text-[11px] text-zinc-400 text-center font-mono">Buka http://${escapeHtml(state.camera.ftpIp)}:8080/tv di browser Smart TV / Laptop</p>
+          <p class="text-[11px] text-zinc-400 text-center font-mono">Buka http://${escapeHtml(state.camera.ftpIp || '192.168.4.166')}:8080 di browser Smart TV / Laptop</p>
         </div>
       `);
       document.getElementById('closeTvBtn').addEventListener('click', closeModal);
@@ -2583,9 +2595,29 @@ ${base64}
     }
 
     function triggerDownload(dataUrl, filename) {
+      const safeName = filename || ('LensaLink_' + Date.now() + '.jpg');
+      const mimeType = (dataUrl && dataUrl.startsWith('data:image/png'))
+        ? 'image/png'
+        : ((dataUrl && dataUrl.startsWith('data:image/webp')) ? 'image/webp' : 'image/jpeg');
+      const nativePtp = (typeof getNativePtpPlugin === 'function') ? getNativePtpPlugin() : null;
+      if (nativePtp && typeof nativePtp.saveImageToGallery === 'function' && dataUrl) {
+        nativePtp.saveImageToGallery({
+          base64: dataUrl,
+          filename: safeName,
+          mimeType
+        }).catch(() => {
+          const a = document.createElement('a');
+          a.href = dataUrl;
+          a.download = safeName;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+        });
+        return;
+      }
       const a = document.createElement('a');
       a.href = dataUrl;
-      a.download = filename;
+      a.download = safeName;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -2673,14 +2705,14 @@ ${base64}
           const srcCanvas = tmp.querySelector('canvas');
           const srcImg = tmp.querySelector('img');
           if (srcCanvas) {
-            ctx.drawImage(srcCanvas, 8, 8, 240, 240);
+            ctx.drawImage(srcCanvas, 4, 4, 248, 248);
             drawCenterLogoOnQrCanvas(outCanvas);
             document.body.removeChild(tmp);
             box.appendChild(outCanvas);
             return;
           } else if (srcImg) {
             srcImg.onload = () => {
-              ctx.drawImage(srcImg, 8, 8, 240, 240);
+              ctx.drawImage(srcImg, 4, 4, 248, 248);
               drawCenterLogoOnQrCanvas(outCanvas);
               if (tmp.parentNode) document.body.removeChild(tmp);
             };
@@ -2743,6 +2775,94 @@ ${base64}
     // =========================================================================
     // EVENT BINDING
     // =========================================================================
+    // =========================================================================
+    // LIVE TV HTTP SERVER SYNC (PORT 8080 VIA NATIVE ANDROID PLUGIN)
+    // =========================================================================
+    let __lastTvSyncKey = '';
+    function buildQrDataUrlForTv(url) {
+      if (!url || !window.QRCode) return '';
+      try {
+        const tmp = document.createElement('div');
+        tmp.style.display = 'none';
+        document.body.appendChild(tmp);
+        new QRCode(tmp, {
+          text: url,
+          width: 240,
+          height: 240,
+          colorDark: '#111318',
+          colorLight: '#FFFFFF',
+          correctLevel: QRCode.CorrectLevel.H
+        });
+        const srcCanvas = tmp.querySelector('canvas');
+        let result = '';
+        if (srcCanvas) {
+          const out = document.createElement('canvas');
+          out.width = 256; out.height = 256;
+          const ctx = out.getContext('2d');
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, 256, 256);
+          ctx.drawImage(srcCanvas, 4, 4, 248, 248);
+          if (typeof drawCenterLogoOnQrCanvas === 'function') drawCenterLogoOnQrCanvas(out);
+          result = out.toDataURL('image/png');
+        }
+        document.body.removeChild(tmp);
+        return result;
+      } catch (e) {
+        return '';
+      }
+    }
+
+    async function syncTvServerState(proj, forceStart = false) {
+      const nativePtp = getNativePtpPlugin();
+      if (!nativePtp || typeof nativePtp.startTvServer !== 'function') return;
+      if (!proj || !proj.tvDisplayEnabled) {
+        if (typeof nativePtp.stopTvServer === 'function') {
+          try { await nativePtp.stopTvServer(); } catch (e) {}
+        }
+        __lastTvSyncKey = '';
+        return;
+      }
+      const latest = (proj.photos && proj.photos.length > 0) ? proj.photos[0] : null;
+      const qrUrl = proj.driveFolderUrl || '';
+      const syncKey = `${proj.id}|${proj.name}|${qrUrl}|${latest ? latest.id : ''}`;
+      if (!forceStart && syncKey === __lastTvSyncKey) return;
+      __lastTvSyncKey = syncKey;
+
+      const payload = {
+        port: 8080,
+        projectName: proj.name || 'LensaLink Pro',
+        folderUrl: qrUrl
+      };
+      if (qrUrl) {
+        const qrPng = buildQrDataUrlForTv(qrUrl);
+        if (qrPng) payload.qrBase64 = qrPng;
+      } else {
+        payload.qrBase64 = '';
+      }
+      if (latest && latest.processedUrl) {
+        payload.photoBase64 = latest.processedUrl;
+        payload.photoId = String(latest.id || Date.now());
+        payload.photoName = latest.name || '';
+      } else {
+        payload.clearPhoto = true;
+      }
+      try {
+        if (forceStart) {
+          const res = await nativePtp.startTvServer(payload);
+          if (res && res.ip) {
+            state.camera.wifiIp = res.ip;
+            state.camera.ftpIp = res.ip;
+            saveState();
+            render();
+          }
+        } else if (typeof nativePtp.updateTvState === 'function') {
+          await nativePtp.updateTvState(payload);
+        }
+      } catch (e) {
+        console.warn('TV server sync failed:', e);
+      }
+    }
+
     function bindScreenEvents() {
       const proj = getActiveProject();
 
@@ -2820,6 +2940,9 @@ ${base64}
             proj[field] = !proj[field];
             saveState();
             render();
+            if (field === 'tvDisplayEnabled') {
+              syncTvServerState(proj, true);
+            }
           }
         });
       });
@@ -3101,6 +3224,7 @@ ${base64}
             }
           }
           else if (act === 'disconnect-usb') {
+            window.__lensalinkManualDisconnect = true;
             const nativePtp = getNativePtpPlugin();
             state.camera.connected = false;
             state.camera.locked = false;
@@ -3134,7 +3258,18 @@ ${base64}
           }
           else if (act === 'import-session-photos') document.getElementById('sessionPhotoInput').click();
           else if (act === 'direct-capture') {
-            document.getElementById('directCameraInput').click();
+            const nativePtp = getNativePtpPlugin();
+            if (state.camera.connected && nativePtp && typeof nativePtp.capturePhoto === 'function') {
+              const btnEl = document.querySelector('[data-action="direct-capture"]');
+              if (btnEl) { btnEl.disabled = true; btnEl.style.opacity = '0.7'; }
+              nativePtp.capturePhoto().catch(() => {
+                // Kamera USB belum siap / bukan mode Sony SDIO
+              }).finally(() => {
+                if (btnEl) { btnEl.disabled = false; btnEl.style.opacity = '1'; }
+              });
+            } else {
+              document.getElementById('directCameraInput').click();
+            }
           }
           else if (act === 'open-all-photos') showAllPhotosModal(proj);
           else if (act === 'save-all-gallery') {
@@ -3271,7 +3406,9 @@ ${base64}
       proj.lastProcessMs = res.processMs;
       proj.photos.unshift(photoObj);
       saveState();
-      render(); // Render instan sebelum upload cloud agar tidak ada delay tampilan
+      render();
+      if (proj.tvDisplayEnabled) syncTvServerState(proj, false); // Render instan sebelum upload cloud agar tidak ada delay tampilan
+      if (proj.tvDisplayEnabled) syncTvServerState(proj, false);
 
       if (state.googleAccount.connected && proj.driveAutoUpload) {
         uploadPhotoToRealDrive(res.processedUrl, filename, proj).then((upRes) => {
@@ -3368,6 +3505,7 @@ ${base64}
       if (!ptp || window.__lensalinkPtpBound) return;
       window.__lensalinkPtpBound = true;
       ptp.addListener('onCameraConnected', (info) => {
+        window.__lensalinkManualDisconnect = false;
         state.camera.connected = true;
         state.camera.locked = true;
         state.camera.model = (info && info.model) ? info.model : 'Kamera USB PTP';
@@ -3426,6 +3564,21 @@ ${base64}
           }
         }).catch(() => {});
       }
+      if (!window.__lensalinkUsbWatch && typeof ptp.connectCamera === 'function') {
+        window.__lensalinkUsbWatch = setInterval(() => {
+          if (state.camera.mode === 'usb' && !state.camera.connected && !window.__lensalinkManualDisconnect) {
+            ptp.connectCamera().then((res) => {
+              if (res && res.connected && !state.camera.connected) {
+                state.camera.connected = true;
+                state.camera.locked = true;
+                state.camera.model = res.model || 'Kamera USB PTP';
+                saveState();
+                render();
+              }
+            }).catch(() => {});
+          }
+        }, 1800);
+      }
       const processedPtpIds = window.__lensalinkProcessedPtpIds || (window.__lensalinkProcessedPtpIds = new Set());
       ptp.addListener('onPhotoReceived', (payload) => {
         const pid = payload && payload.ptpId ? String(payload.ptpId) : '';
@@ -3476,6 +3629,12 @@ ${base64}
     })();
 
     initNativePtpListeners();
+    setTimeout(() => {
+      try {
+        const p = getActiveProject();
+        if (p && p.tvDisplayEnabled) syncTvServerState(p, true);
+      } catch (e) {}
+    }, 650);
     restoreAllProjectPhotos();
     render();
 

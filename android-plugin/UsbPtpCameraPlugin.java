@@ -25,6 +25,9 @@ import android.os.Environment;
 import android.provider.MediaStore;
 import java.io.OutputStream;
 import java.io.BufferedReader;
+import java.net.InetSocketAddress;
+import java.io.OutputStreamWriter;
+import java.io.BufferedWriter;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.Inet4Address;
@@ -1036,34 +1039,45 @@ public class UsbPtpCameraPlugin extends Plugin {
             return;
         }
         transferExecutor.execute(() -> {
+            final byte[] press = new byte[]{0x02, 0x00};
+            final byte[] release = new byte[]{0x01, 0x00};
+            boolean pressedAny = false;
             try {
-                byte[] press = new byte[]{0x02, 0x00};
-                byte[] release = new byte[]{0x01, 0x00};
+                pressedAny = true;
                 synchronized (activeConnection) {
-                    // Half-press S1 (autofokus)
+                    // Half-press S1 (autofokus singkat 100ms)
                     ptpCommandWithData(activeConnection, sonyEpOut, sonyEpIn,
-                            SONY_OC_SDIO_CONTROL_DEVICE, new int[]{SONY_DPC_SHUTTER_HALF}, press, 2500);
+                            SONY_OC_SDIO_CONTROL_DEVICE, new int[]{SONY_DPC_SHUTTER_HALF}, press, 2000);
                 }
-                Thread.sleep(160);
+                Thread.sleep(100);
                 synchronized (activeConnection) {
-                    // Full-press S2 (jepret)
+                    // Full-press S2 (jepret 80ms)
                     ptpCommandWithData(activeConnection, sonyEpOut, sonyEpIn,
-                            SONY_OC_SDIO_CONTROL_DEVICE, new int[]{SONY_DPC_SHUTTER_FULL}, press, 3000);
+                            SONY_OC_SDIO_CONTROL_DEVICE, new int[]{SONY_DPC_SHUTTER_FULL}, press, 2500);
                 }
-                Thread.sleep(120);
-                synchronized (activeConnection) {
-                    // Lepas S2 lalu S1
-                    ptpCommandWithData(activeConnection, sonyEpOut, sonyEpIn,
-                            SONY_OC_SDIO_CONTROL_DEVICE, new int[]{SONY_DPC_SHUTTER_FULL}, release, 2000);
-                    ptpCommandWithData(activeConnection, sonyEpOut, sonyEpIn,
-                            SONY_OC_SDIO_CONTROL_DEVICE, new int[]{SONY_DPC_SHUTTER_HALF}, release, 2000);
-                }
+                Thread.sleep(80);
                 JSObject ret = new JSObject();
                 ret.put("triggered", true);
                 call.resolve(ret);
             } catch (Exception e) {
                 Log.e(TAG, "Gagal memicu shutter USB", e);
                 call.reject("Gagal memicu shutter kamera USB: " + e.getMessage());
+            } finally {
+                // Pastikan S2 lalu S1 selalu dilepas agar kamera tidak nyangkut half-press
+                if (pressedAny && activeConnection != null && sonyEpOut != null && sonyEpIn != null) {
+                    try {
+                        synchronized (activeConnection) {
+                            try {
+                                ptpCommandWithData(activeConnection, sonyEpOut, sonyEpIn,
+                                        SONY_OC_SDIO_CONTROL_DEVICE, new int[]{SONY_DPC_SHUTTER_FULL}, release, 1500);
+                            } catch (Exception ignored) {}
+                            try {
+                                ptpCommandWithData(activeConnection, sonyEpOut, sonyEpIn,
+                                        SONY_OC_SDIO_CONTROL_DEVICE, new int[]{SONY_DPC_SHUTTER_HALF}, release, 1500);
+                            } catch (Exception ignored) {}
+                        }
+                    } catch (Exception ignored) {}
+                }
             }
         });
     }
@@ -1424,6 +1438,334 @@ public class UsbPtpCameraPlugin extends Plugin {
         call.resolve(ret);
     }
 
+
+    // =========================================================================
+    // EMBEDDED WI-FI FTP SERVER (PURE JAVA, PASV/EPSV/PORT, CONFIGURABLE PORT)
+    // =========================================================================
+    private static final int DEFAULT_FTP_PORT = 2221;
+    private static volatile ServerSocket sFtpServerSocket = null;
+    private static volatile Thread sFtpServerThread = null;
+    private static volatile boolean sFtpRunning = false;
+    private static volatile int sFtpPort = DEFAULT_FTP_PORT;
+    private static volatile String sFtpUser = "lensalink";
+    private static volatile String sFtpPass = "pro2026";
+    private static volatile int sFtpPhotoCount = 0;
+
+    private static String extractFilenameOnly(String rawPath) {
+        if (rawPath == null) return "FTP_" + System.currentTimeMillis() + ".jpg";
+        String clean = rawPath.trim().replace('\\', '/');
+        int slash = clean.lastIndexOf('/');
+        if (slash >= 0) clean = clean.substring(slash + 1);
+        if (clean.isEmpty()) clean = "FTP_" + System.currentTimeMillis() + ".jpg";
+        return clean;
+    }
+
+    private void handleFtpClient(Socket ctrl) {
+        BufferedReader reader = null;
+        BufferedWriter writer = null;
+        ServerSocket pasvSocket = null;
+        String activeDataHost = null;
+        int activeDataPort = -1;
+        String pendingUser = "";
+        boolean authed = false;
+        String cwd = "/";
+
+        try {
+            ctrl.setSoTimeout(120000);
+            reader = new BufferedReader(new InputStreamReader(ctrl.getInputStream(), StandardCharsets.UTF_8));
+            writer = new BufferedWriter(new OutputStreamWriter(ctrl.getOutputStream(), StandardCharsets.UTF_8));
+
+            final BufferedWriter out = writer;
+            sendFtpLine(out, "220 LensaLink Pro FTP Server Ready");
+
+            String line;
+            while (sFtpRunning && (line = reader.readLine()) != null) {
+                line = line.trim();
+                if (line.isEmpty()) continue;
+                int sp = line.indexOf(' ');
+                String cmd = (sp >= 0 ? line.substring(0, sp) : line).toUpperCase();
+                String arg = (sp >= 0 ? line.substring(sp + 1) : "").trim();
+
+                switch (cmd) {
+                    case "USER":
+                        pendingUser = arg;
+                        sendFtpLine(out, "331 Password required for " + arg);
+                        break;
+                    case "PASS":
+                        if (pendingUser.equals(sFtpUser) && arg.equals(sFtpPass)) {
+                            authed = true;
+                            sendFtpLine(out, "230 User logged in");
+                        } else if (sFtpUser.isEmpty() && sFtpPass.isEmpty()) {
+                            authed = true;
+                            sendFtpLine(out, "230 Anonymous login ok");
+                        } else {
+                            authed = false;
+                            sendFtpLine(out, "530 Login incorrect");
+                        }
+                        break;
+                    case "SYST":
+                        sendFtpLine(out, "215 UNIX Type: L8");
+                        break;
+                    case "FEAT":
+                        sendFtpLine(out, "211-Features:");
+                        sendFtpLine(out, " UTF8");
+                        sendFtpLine(out, " SIZE");
+                        sendFtpLine(out, " PASV");
+                        sendFtpLine(out, " EPSV");
+                        sendFtpLine(out, " MDTM");
+                        sendFtpLine(out, "211 End");
+                        break;
+                    case "OPTS":
+                        sendFtpLine(out, "200 OK");
+                        break;
+                    case "TYPE":
+                    case "MODE":
+                    case "STRU":
+                    case "NOOP":
+                        sendFtpLine(out, "200 OK");
+                        break;
+                    case "PWD":
+                    case "XPWD":
+                        sendFtpLine(out, "257 \"" + cwd + "\" is current directory");
+                        break;
+                    case "CWD":
+                    case "XCWD":
+                        if (!arg.isEmpty()) {
+                            cwd = arg.startsWith("/") ? arg : (cwd.endsWith("/") ? cwd + arg : cwd + "/" + arg);
+                        }
+                        sendFtpLine(out, "250 Directory changed to " + cwd);
+                        break;
+                    case "CDUP":
+                        cwd = "/";
+                        sendFtpLine(out, "250 OK");
+                        break;
+                    case "MKD":
+                    case "XMKD":
+                        sendFtpLine(out, "257 \"" + arg + "\" created");
+                        break;
+                    case "DELE":
+                    case "RMD":
+                    case "XRMD":
+                        sendFtpLine(out, "250 OK");
+                        break;
+                    case "SIZE":
+                        sendFtpLine(out, "550 File not found");
+                        break;
+                    case "PASV": {
+                        if (pasvSocket != null) {
+                            try { pasvSocket.close(); } catch (Exception ignored) {}
+                        }
+                        activeDataHost = null;
+                        activeDataPort = -1;
+                        pasvSocket = new ServerSocket(0);
+                        pasvSocket.setSoTimeout(15000);
+                        int p = pasvSocket.getLocalPort();
+                        String ip = findLocalIpAddress();
+                        if (ip.isEmpty() && ctrl.getLocalAddress() != null) {
+                            ip = ctrl.getLocalAddress().getHostAddress();
+                        }
+                        if (ip == null || ip.isEmpty() || ip.contains(":")) ip = "127.0.0.1";
+                        String[] parts = ip.split("\\.");
+                        if (parts.length != 4) parts = new String[]{"127", "0", "0", "1"};
+                        sendFtpLine(out, "227 Entering Passive Mode ("
+                                + parts[0] + "," + parts[1] + "," + parts[2] + "," + parts[3] + ","
+                                + (p >> 8) + "," + (p & 0xFF) + ")");
+                        break;
+                    }
+                    case "EPSV": {
+                        if (pasvSocket != null) {
+                            try { pasvSocket.close(); } catch (Exception ignored) {}
+                        }
+                        activeDataHost = null;
+                        activeDataPort = -1;
+                        pasvSocket = new ServerSocket(0);
+                        pasvSocket.setSoTimeout(15000);
+                        int p = pasvSocket.getLocalPort();
+                        sendFtpLine(out, "229 Entering Extended Passive Mode (|||" + p + "|)");
+                        break;
+                    }
+                    case "PORT": {
+                        String[] nums = arg.split(",");
+                        if (nums.length == 6) {
+                            try {
+                                activeDataHost = nums[0] + "." + nums[1] + "." + nums[2] + "." + nums[3];
+                                activeDataPort = (Integer.parseInt(nums[4]) << 8) | Integer.parseInt(nums[5]);
+                                sendFtpLine(out, "200 PORT command successful");
+                            } catch (Exception ex) {
+                                sendFtpLine(out, "501 Invalid PORT argument");
+                            }
+                        } else {
+                            sendFtpLine(out, "501 Invalid PORT argument");
+                        }
+                        break;
+                    }
+                    case "LIST":
+                    case "NLST": {
+                        if (!authed) { sendFtpLine(out, "530 Not logged in"); break; }
+                        sendFtpLine(out, "150 Opening data connection");
+                        Socket dataSock = openFtpDataSocket(pasvSocket, activeDataHost, activeDataPort);
+                        pasvSocket = null;
+                        activeDataHost = null;
+                        activeDataPort = -1;
+                        if (dataSock != null) {
+                            try { dataSock.close(); } catch (Exception ignored) {}
+                        }
+                        sendFtpLine(out, "226 Transfer complete");
+                        break;
+                    }
+                    case "STOR":
+                    case "STOU":
+                    case "APPE": {
+                        if (!authed) { sendFtpLine(out, "530 Not logged in"); break; }
+                        String fname = extractFilenameOnly(arg);
+                        sendFtpLine(out, "150 Opening binary data connection for " + fname);
+                        Socket dataSock = openFtpDataSocket(pasvSocket, activeDataHost, activeDataPort);
+                        pasvSocket = null;
+                        activeDataHost = null;
+                        activeDataPort = -1;
+                        if (dataSock == null) {
+                            sendFtpLine(out, "425 Can't open data connection");
+                            break;
+                        }
+                        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                        try (InputStream din = dataSock.getInputStream()) {
+                            byte[] buf = new byte[32768];
+                            int r;
+                            while ((r = din.read(buf)) > 0) {
+                                bos.write(buf, 0, r);
+                            }
+                        } finally {
+                            try { dataSock.close(); } catch (Exception ignored) {}
+                        }
+                        byte[] fileBytes = bos.toByteArray();
+                        sendFtpLine(out, "226 Transfer complete");
+
+                        if (fileBytes.length >= 4 && (fileBytes[0] & 0xFF) == 0xFF && (fileBytes[1] & 0xFF) == 0xD8) {
+                            String lower = fname.toLowerCase();
+                            if (!(lower.endsWith(".jpg") || lower.endsWith(".jpeg"))) {
+                                fname = fname + ".jpg";
+                            }
+                            sFtpPhotoCount++;
+                            emitPhotoSafely(fname, fileBytes);
+                        }
+                        break;
+                    }
+                    case "QUIT":
+                        sendFtpLine(out, "221 Goodbye");
+                        return;
+                    default:
+                        sendFtpLine(out, "502 Command not implemented: " + cmd);
+                        break;
+                }
+            }
+        } catch (Exception e) {
+            Log.d(TAG, "FTP client closed: " + e.getMessage());
+        } finally {
+            if (pasvSocket != null) { try { pasvSocket.close(); } catch (Exception ignored) {} }
+            try { ctrl.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    private Socket openFtpDataSocket(ServerSocket pasvSocket, String activeHost, int activePort) {
+        try {
+            if (pasvSocket != null) {
+                Socket s = pasvSocket.accept();
+                s.setSoTimeout(30000);
+                try { pasvSocket.close(); } catch (Exception ignored) {}
+                return s;
+            }
+            if (activeHost != null && activePort > 0) {
+                Socket s = new Socket();
+                s.connect(new InetSocketAddress(activeHost, activePort), 8000);
+                s.setSoTimeout(30000);
+                return s;
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "FTP data connection error: " + e.getMessage());
+        }
+        return null;
+    }
+
+    private static void sendFtpLine(BufferedWriter out, String msg) throws IOException {
+        out.write(msg);
+        out.write("\r\n");
+        out.flush();
+    }
+
+    private synchronized void startFtpSocketServer(int port, String user, String pass) throws Exception {
+        stopFtpSocketServer();
+        sFtpPort = port;
+        sFtpUser = (user != null) ? user : "";
+        sFtpPass = (pass != null) ? pass : "";
+        ServerSocket ss = new ServerSocket();
+        ss.setReuseAddress(true);
+        ss.bind(new InetSocketAddress("0.0.0.0", port));
+        sFtpServerSocket = ss;
+        sFtpRunning = true;
+        sFtpServerThread = new Thread(() -> {
+            while (sFtpRunning && !ss.isClosed()) {
+                try {
+                    Socket client = ss.accept();
+                    new Thread(() -> handleFtpClient(client), "LensaLink-FTP-Client").start();
+                } catch (Exception e) {
+                    if (!sFtpRunning) break;
+                }
+            }
+        }, "LensaLink-FTP-Server");
+        sFtpServerThread.setDaemon(true);
+        sFtpServerThread.start();
+    }
+
+    private synchronized void stopFtpSocketServer() {
+        sFtpRunning = false;
+        if (sFtpServerSocket != null) {
+            try { sFtpServerSocket.close(); } catch (Exception ignored) {}
+            sFtpServerSocket = null;
+        }
+        if (sFtpServerThread != null) {
+            sFtpServerThread.interrupt();
+            sFtpServerThread = null;
+        }
+    }
+
+    @PluginMethod
+    public void startFtpServer(PluginCall call) {
+        int port = call.getInt("port", DEFAULT_FTP_PORT);
+        if (port < 1024 || port > 65535) {
+            call.reject("Port FTP harus di antara 1024 sampai 65535 (Android tidak mengizinkan port di bawah 1024).");
+            return;
+        }
+        String user = call.getString("username", "lensalink");
+        String pass = call.getString("password", "pro2026");
+        try {
+            startFtpSocketServer(port, user, pass);
+            sKeepAliveLocked = true;
+            CameraKeepAliveService.start(getContext(), "FTP :" + port);
+            String ip = findLocalIpAddress();
+            JSObject ret = new JSObject();
+            ret.put("running", true);
+            ret.put("ip", ip);
+            ret.put("port", port);
+            ret.put("username", user);
+            call.resolve(ret);
+        } catch (Exception e) {
+            Log.e(TAG, "Gagal menjalankan FTP server di port " + port, e);
+            call.reject("Gagal menjalankan server FTP di port " + port + ": " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void stopFtpServer(PluginCall call) {
+        stopFtpSocketServer();
+        if (!isMonitoring.get()) {
+            sKeepAliveLocked = false;
+            CameraKeepAliveService.stop(getContext());
+        }
+        JSObject ret = new JSObject();
+        ret.put("running", false);
+        call.resolve(ret);
+    }
+
     @Override
     protected void handleOnDestroy() {
         try { getContext().unregisterReceiver(usbReceiver); } catch (Exception ignored) {}
@@ -1432,6 +1774,7 @@ public class UsbPtpCameraPlugin extends Plugin {
             sKeepAliveLocked = false;
             sActiveModelName = "";
             CameraKeepAliveService.stop(getContext());
+            stopFtpSocketServer();
             stopTvHttpServer();
             closeCamera();
             transferExecutor.shutdownNow();

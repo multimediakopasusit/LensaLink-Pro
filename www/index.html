@@ -304,13 +304,293 @@
       { id: 'bw_classic', name: 'B&W Classic', sub: 'Preset Bawaan', badge: 'B&W CLASSIC', filterFn: (i) => `grayscale(${1 * i}) contrast(${1 + 0.24 * i}) brightness(${1 + 0.02 * i})` },
     ];
 
-    const APP_VERSION = 'v3.2';
-    const DEFAULT_LOGIN_USER = 'admin';
-    const DEFAULT_LOGIN_PASS = '101112';
+    const APP_VERSION = 'v3.6';
     const ADMIN_AUTH_KEY = 'lensalink_admin_authed_v1';
+    const FB_AUTH_CACHE_KEY = 'lensalink_fb_auth_v1';
+
+    // Konfigurasi Firebase LensaLink Pro (tertanam permanen di APK)
+    const FIREBASE_CONFIG = {
+      projectId: 'lensalink-pro-d4213',
+      apiKey: 'AIzaSyCCybrPeH0rW-zeRiKDds_OMK_amwA5TDw'
+    };
 
     function isAdminAuthed() {
       try { return sessionStorage.getItem(ADMIN_AUTH_KEY) === '1'; } catch (e) { return false; }
+    }
+
+    function isFirebaseConfigured() {
+      return Boolean(String(FIREBASE_CONFIG.projectId || '').trim() && String(FIREBASE_CONFIG.apiKey || '').trim());
+    }
+
+    function readFbAuthCache() {
+      try {
+        const raw = localStorage.getItem(FB_AUTH_CACHE_KEY);
+        return raw ? JSON.parse(raw) : null;
+      } catch (e) { return null; }
+    }
+
+    function writeFbAuthCache(obj) {
+      try { localStorage.setItem(FB_AUTH_CACHE_KEY, JSON.stringify({ ...obj, cachedAt: new Date().toISOString() })); } catch (e) {}
+    }
+
+    function fbDocUrl(collection, docId) {
+      const pid = String(FIREBASE_CONFIG.projectId || '').trim();
+      return `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(pid)}/databases/(default)/documents/${encodeURIComponent(collection)}/${encodeURIComponent(docId)}`;
+    }
+
+    function fbFieldValue(fields, key) {
+      if (!fields || !fields[key]) return '';
+      const v = fields[key];
+      if (v.stringValue !== undefined) return v.stringValue;
+      if (v.booleanValue !== undefined) return v.booleanValue;
+      if (v.integerValue !== undefined) return Number(v.integerValue);
+      return '';
+    }
+
+    function getCompactDeviceModel() {
+      const ua = navigator.userAgent || '';
+      const m = ua.match(/Android\s[\d.]+;\s*([^)]+)/i);
+      return m && m[1] ? m[1].split('Build')[0].trim().slice(0, 48) : 'Android Device';
+    }
+
+    async function fbExchangeGoogleIdToken(googleIdToken) {
+      const key = String(FIREBASE_CONFIG.apiKey || '').trim();
+      const res = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:signInWithIdp?key=${encodeURIComponent(key)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          postBody: `id_token=${encodeURIComponent(googleIdToken)}&providerId=google.com`,
+          requestUri: 'http://localhost',
+          returnIdpCredential: true,
+          returnSecureToken: true
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const code = (data && data.error && data.error.message) || '';
+        throw new Error('Gagal verifikasi akun Google di Firebase' + (code ? ' (' + code + ')' : ''));
+      }
+      return {
+        idToken: data.idToken,
+        refreshToken: data.refreshToken,
+        uid: data.localId,
+        email: data.email || '',
+        displayName: data.displayName || ''
+      };
+    }
+
+    async function fbAuthRefreshToken(refreshToken) {
+      const key = String(FIREBASE_CONFIG.apiKey || '').trim();
+      const res = await fetch(`https://securetoken.googleapis.com/v1/token?key=${encodeURIComponent(key)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: `grant_type=refresh_token&refresh_token=${encodeURIComponent(refreshToken)}`
+      });
+      if (!res.ok) throw new Error('REFRESH_FAILED');
+      const data = await res.json();
+      return {
+        idToken: data.id_token,
+        refreshToken: data.refresh_token || refreshToken,
+        uid: data.user_id
+      };
+    }
+
+    async function fbGetDocAuthed(collection, docId, idToken) {
+      const res = await fetch(fbDocUrl(collection, docId), {
+        method: 'GET',
+        headers: { Authorization: 'Bearer ' + idToken }
+      });
+      if (res.status === 404) return null;
+      if (res.status === 401 || res.status === 403) {
+        const e = new Error('PERMISSION_DENIED');
+        e.code = res.status;
+        throw e;
+      }
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      return data && data.fields ? data.fields : null;
+    }
+
+    async function fbCreatePendingDevice(deviceId, authInfo) {
+      const nowIso = new Date().toISOString();
+      const fields = {
+        deviceId: { stringValue: deviceId },
+        ownerUid: { stringValue: authInfo.uid },
+        email: { stringValue: authInfo.email },
+        displayName: { stringValue: authInfo.displayName || '' },
+        status: { stringValue: 'pending' },
+        appVersion: { stringValue: APP_VERSION },
+        model: { stringValue: getCompactDeviceModel() },
+        createdAt: { stringValue: nowIso },
+        lastLoginAt: { stringValue: nowIso }
+      };
+      const res = await fetch(fbDocUrl('devices', deviceId), {
+        method: 'PATCH',
+        headers: {
+          Authorization: 'Bearer ' + authInfo.idToken,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ fields })
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error((data && data.error && data.error.message) || ('HTTP ' + res.status));
+      }
+      return true;
+    }
+
+    async function fbUpdateDeviceMeta(deviceId, authInfo) {
+      const nowIso = new Date().toISOString();
+      const fields = {
+        email: { stringValue: authInfo.email },
+        displayName: { stringValue: authInfo.displayName || '' },
+        appVersion: { stringValue: APP_VERSION },
+        model: { stringValue: getCompactDeviceModel() },
+        lastLoginAt: { stringValue: nowIso }
+      };
+      const mask = 'updateMask.fieldPaths=email&updateMask.fieldPaths=displayName&updateMask.fieldPaths=appVersion&updateMask.fieldPaths=model&updateMask.fieldPaths=lastLoginAt';
+      await fetch(fbDocUrl('devices', deviceId) + '?' + mask, {
+        method: 'PATCH',
+        headers: {
+          Authorization: 'Bearer ' + authInfo.idToken,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ fields })
+      }).catch(() => {});
+    }
+
+    async function loginWithGoogleAndFirebase() {
+      const deviceId = state.deviceId;
+      const gAuth = getNativeGoogleAuth();
+      if (!gAuth) {
+        // Fallback pratinjau browser: izinkan jika sedang tidak di APK Android agar UI tetap dapat dilihat
+        return { ok: false, reason: 'Login Google native aktif di APK Android. Instal build APK terbaru untuk masuk dengan akun Google.' };
+      }
+      try {
+        if (typeof gAuth.initialize === 'function') {
+          const initOpts = {
+            scopes: ['profile', 'email', 'https://www.googleapis.com/auth/drive.file'],
+            grantOfflineAccess: false
+          };
+          await gAuth.initialize(initOpts);
+        }
+        const user = await gAuth.signIn();
+        const email = (user && (user.email || (user.profile && user.profile.email))) || '';
+        const name = (user && (user.name || user.givenName || user.displayName)) || (email ? email.split('@')[0] : 'Pengguna Google');
+        const googleIdToken = (user && ((user.authentication && user.authentication.idToken) || user.idToken || '')) || '';
+        let driveAccessToken = (user && ((user.authentication && user.authentication.accessToken) || user.accessToken || '')) || '';
+
+        if (!googleIdToken) {
+          return { ok: false, reason: 'Token identitas Google (idToken) tidak dikembalikan. Pastikan SHA-1 APK terdaftar di Firebase & Google Cloud Console.' };
+        }
+
+        // 1. Tukar idToken Google -> Firebase Authentication
+        const authInfo = await fbExchangeGoogleIdToken(googleIdToken);
+        authInfo.email = authInfo.email || email;
+        authInfo.displayName = authInfo.displayName || name;
+
+        // 2. Cek / daftarkan perangkat di Firestore devices/{deviceId}
+        const devFields = await fbGetDocAuthed('devices', deviceId, authInfo.idToken);
+        if (!devFields) {
+          await fbCreatePendingDevice(deviceId, authInfo);
+          writeFbAuthCache({ deviceId, uid: authInfo.uid, email: authInfo.email, idToken: authInfo.idToken, refreshToken: authInfo.refreshToken, status: 'pending' });
+          return { ok: false, reason: `Perangkat baru terdaftar & menunggu persetujuan developer. Kirim ID ini: ${deviceId}` };
+        }
+        const devStatus = String(fbFieldValue(devFields, 'status') || 'pending').toLowerCase();
+        writeFbAuthCache({ deviceId, uid: authInfo.uid, email: authInfo.email, idToken: authInfo.idToken, refreshToken: authInfo.refreshToken, status: devStatus });
+        if (devStatus === 'blocked' || devStatus === 'nonaktif') {
+          return { ok: false, reason: `Akses perangkat ini dinonaktifkan oleh developer. (ID: ${deviceId})` };
+        }
+        if (devStatus !== 'active') {
+          return { ok: false, reason: `Perangkat menunggu persetujuan developer. Kirim ID ini: ${deviceId}` };
+        }
+
+        await fbUpdateDeviceMeta(deviceId, authInfo);
+
+        // 3. Sekalian hubungkan akun Google Drive (tidak perlu login 2x)
+        state.appAccount = { loggedIn: true, email: authInfo.email, provider: 'Google' };
+        if (driveAccessToken) {
+          state.googleAccount.connected = true;
+          state.googleAccount.email = authInfo.email;
+          state.googleAccount.name = authInfo.displayName;
+          state.googleAccount.accessToken = driveAccessToken;
+          // Auto-buat folder QR Code Tamu di latar belakang jika belum ada
+          const proj = getActiveProject();
+          if (proj) {
+            if (!proj.driveFolderId || isFakeDriveFolderUrl(proj.driveFolderUrl)) {
+              createRealDriveFolder(proj, driveAccessToken, proj.driveFolderName || 'QR Code Tamu').then((c) => {
+                if (c) {
+                  state.defaultDriveFolderId = c.id;
+                  state.defaultDriveFolderName = c.name;
+                  state.defaultDriveFolderUrl = c.webViewLink;
+                  saveState();
+                  render();
+                }
+              }).catch(() => {});
+            }
+          } else if (!state.defaultDriveFolderId) {
+            createRealDriveFolder(null, driveAccessToken, 'QR Code Tamu').then((c) => {
+              if (c) {
+                state.defaultDriveFolderId = c.id;
+                state.defaultDriveFolderName = c.name;
+                state.defaultDriveFolderUrl = c.webViewLink;
+                saveState();
+              }
+            }).catch(() => {});
+          }
+        }
+        saveState();
+        return { ok: true, mode: 'firebase_google', status: 'active' };
+      } catch (err) {
+        const msg = err && (err.message || err.error || '') ? String(err.message || err.error) : '';
+        if (msg === 'PERMISSION_DENIED') {
+          return { ok: false, reason: `Akses perangkat ditolak oleh aturan keamanan server. (ID: ${deviceId})` };
+        }
+        const cached = readFbAuthCache();
+        if (cached && cached.deviceId === deviceId && cached.status === 'active') {
+          return { ok: true, mode: 'offline_cache', status: 'active' };
+        }
+        const code = err && (err.code || err.statusCode) ? ' (Kode: ' + (err.code || err.statusCode) + ')' : '';
+        return { ok: false, reason: (msg || 'Gagal masuk dengan Google.') + code };
+      }
+    }
+
+    async function verifyDeviceAccessLive() {
+      if (!isFirebaseConfigured() || !isAdminAuthed()) return;
+      const cached = readFbAuthCache();
+      if (!cached || cached.deviceId !== state.deviceId || (!cached.idToken && !cached.refreshToken)) {
+        try { sessionStorage.removeItem(ADMIN_AUTH_KEY); } catch (e) {}
+        state.screen = 'account_login';
+        render();
+        return;
+      }
+      try {
+        let token = cached.idToken;
+        let devFields = null;
+        try {
+          devFields = await fbGetDocAuthed('devices', state.deviceId, token);
+        } catch (e) {
+          if (e && e.code === 401 && cached.refreshToken) {
+            const ref = await fbAuthRefreshToken(cached.refreshToken);
+            token = ref.idToken;
+            writeFbAuthCache({ ...cached, idToken: ref.idToken, refreshToken: ref.refreshToken });
+            devFields = await fbGetDocAuthed('devices', state.deviceId, token);
+          } else {
+            throw e;
+          }
+        }
+        if (!devFields) return;
+        const devStatus = String(fbFieldValue(devFields, 'status') || 'pending').toLowerCase();
+        writeFbAuthCache({ ...cached, idToken: token, status: devStatus });
+        if (devStatus !== 'active') {
+          try { sessionStorage.removeItem(ADMIN_AUTH_KEY); } catch (e) {}
+          state.screen = 'account_login';
+          window.__lensalinkLoginErr = devStatus === 'pending'
+            ? `Perangkat menunggu persetujuan developer. (ID: ${state.deviceId})`
+            : `Akses perangkat ini telah dinonaktifkan oleh developer. (ID: ${state.deviceId})`;
+          render();
+        }
+      } catch (e) {}
     }
 
     const COMPRESSION_MODES = {
@@ -1194,21 +1474,19 @@ ${base64}
               </p>
             </div>
 
-            <form id="adminLoginForm" class="w-full rounded-2xl p-5 text-left space-y-3.5" style="background-color:#F8F9FC; border:1px solid #E2E5EC;">
-              <div class="space-y-1.5">
-                <label for="loginUsernameInput" class="block text-[11px] font-bold uppercase tracking-wider" style="color:#374151;">Username</label>
-                <input id="loginUsernameInput" type="text" autocomplete="username" placeholder="" class="w-full px-3.5 py-3 rounded-xl text-sm font-semibold focus:outline-none" style="background-color:#FFFFFF; border:1px solid #D1D5DB; color:#111318;" />
-              </div>
-              <div class="space-y-1.5">
-                <label for="loginPasswordInput" class="block text-[11px] font-bold uppercase tracking-wider" style="color:#374151;">Password</label>
-                <input id="loginPasswordInput" type="password" autocomplete="current-password" placeholder="" class="w-full px-3.5 py-3 rounded-xl text-sm font-semibold focus:outline-none" style="background-color:#FFFFFF; border:1px solid #D1D5DB; color:#111318;" />
-              </div>
-              <p id="loginErrorMsg" class="hidden text-[11px] font-semibold" style="color:#B91C1C;"></p>
-              <button type="submit" id="adminLoginSubmitBtn" class="w-full py-3.5 rounded-xl font-bold text-sm tracking-wide flex items-center justify-center gap-2 transition-all" style="background-color:#800000; color:#FFFFFF;">
-                <span>${isEn ? 'Sign In' : 'Masuk'}</span>
-                <i data-lucide="arrow-right" class="w-4 h-4"></i>
+            <div class="w-full rounded-2xl p-5 text-center space-y-3.5" style="background-color:#F8F9FC; border:1px solid #E2E5EC;">
+              <p id="loginErrorMsg" class="${window.__lensalinkLoginErr ? '' : 'hidden '}text-[11px] font-semibold text-left leading-relaxed" style="color:#B91C1C;">${escapeHtml(window.__lensalinkLoginErr || '')}</p>
+              <button type="button" data-action="google-app-login" id="googleAppLoginBtn" class="w-full py-3.5 px-4 rounded-xl font-bold text-sm flex items-center justify-center gap-2.5 transition-all" style="background-color:#800000; color:#FFFFFF;">
+                <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                  <path fill="#FFFFFF" d="M21.35 11.1h-9.17v2.73h6.51c-.33 3.81-3.5 5.44-6.5 5.44C8.36 19.27 5 16.25 5 12c0-4.1 3.2-7.27 7.2-7.27 3.09 0 4.9 1.97 4.9 1.97L19 4.72S16.56 2 12.1 2C6.42 2 2.03 6.8 2.03 12c0 5.05 4.13 10 10.22 10 5.35 0 9.25-3.67 9.25-9.09 0-1.15-.15-1.81-.15-1.81Z"/>
+                </svg>
+                <span>${isEn ? 'Sign in with Google' : 'Masuk dengan Google'}</span>
               </button>
-            </form>
+              <div class="pt-2 flex items-center justify-between gap-2 border-t" style="border-color:#E5E7EB;">
+                <span class="text-[10px] font-semibold" style="color:#6B7280;">ID: <strong style="color:#374151;">${escapeHtml(state.deviceId)}</strong></span>
+                <button type="button" data-action="copy-device-id" class="text-[10px] font-bold" style="color:#800000;">Salin ID</button>
+              </div>
+            </div>
           </div>
 
           <div class="pt-4 flex flex-col items-center w-full max-w-[360px]">
@@ -2365,6 +2643,19 @@ ${base64}
             </button>
           </div>
 
+          <div class="card-box p-4 space-y-3">
+            <div class="flex items-start justify-between gap-2">
+              <div>
+                <h2 class="text-sm font-bold">ID Perangkat &amp; Keamanan</h2>
+                <p class="text-xs text-zinc-400 mt-0.5">ID HP: <strong>${escapeHtml(state.deviceId)}</strong></p>
+              </div>
+              <span class="px-2.5 py-1 rounded-lg text-[10px] font-bold" style="${isFirebaseConfigured() ? 'background:#ECFDF5;color:#047857;border:1px solid #A7F3D0;' : 'background:#FEF2F2;color:#B91C1C;border:1px solid #FECACA;'}">
+                ${isFirebaseConfigured() ? 'Terkoneksi' : 'Belum Diatur'}
+              </span>
+            </div>
+            <button type="button" data-action="copy-device-id" class="w-full py-2.5 rounded-xl sub-box text-xs font-bold">Salin ID HP</button>
+          </div>
+
           <div class="card-box p-4 flex items-center justify-between">
             <div>
               <h2 class="text-sm font-bold">${t('app_version')}</h2>
@@ -3071,31 +3362,75 @@ ${base64}
         });
       });
 
-      const adminLoginForm = document.getElementById('adminLoginForm');
-      if (adminLoginForm) {
-        adminLoginForm.addEventListener('submit', (e) => {
-          e.preventDefault();
-          const u = (document.getElementById('loginUsernameInput')?.value || '').trim();
-          const p = (document.getElementById('loginPasswordInput')?.value || '');
-          const errEl = document.getElementById('loginErrorMsg');
-          if (u === DEFAULT_LOGIN_USER && p === DEFAULT_LOGIN_PASS) {
-            try { sessionStorage.setItem(ADMIN_AUTH_KEY, '1'); } catch (err) {}
-            state.activeTab = 'beranda';
-            state.screen = 'home';
-            render();
-          } else {
-            if (errEl) {
-              errEl.textContent = state.lang === 'en' ? 'Incorrect username or password.' : 'Username atau password salah.';
-              errEl.classList.remove('hidden');
-            }
-          }
-        });
-      }
-
       document.querySelectorAll('[data-action]').forEach(btn => {
         btn.addEventListener('click', async () => {
           const act = btn.getAttribute('data-action');
           if (act === 'open-new-project') showNewProjectModal();
+          else if (act === 'google-app-login') {
+            const btnEl = document.getElementById('googleAppLoginBtn');
+            const errEl = document.getElementById('loginErrorMsg');
+            if (btnEl) {
+              btnEl.disabled = true;
+              btnEl.style.opacity = '0.7';
+              const sp = btnEl.querySelector('span');
+              if (sp) sp.textContent = 'Menghubungkan...';
+            }
+            const result = await loginWithGoogleAndFirebase();
+            if (btnEl) {
+              btnEl.disabled = false;
+              btnEl.style.opacity = '1';
+              const sp = btnEl.querySelector('span');
+              if (sp) sp.textContent = state.lang === 'en' ? 'Sign in with Google' : 'Masuk dengan Google';
+            }
+            if (result.ok) {
+              window.__lensalinkLoginErr = '';
+              try { sessionStorage.setItem(ADMIN_AUTH_KEY, '1'); } catch (e) {}
+              state.activeTab = 'beranda';
+              state.screen = 'home';
+              render();
+            } else {
+              window.__lensalinkLoginErr = result.reason || 'Gagal masuk dengan Google.';
+              if (errEl) {
+                errEl.textContent = window.__lensalinkLoginErr;
+                errEl.classList.remove('hidden');
+              }
+            }
+          }
+          else if (act === 'copy-device-id') {
+            const textToCopy = String(state.deviceId || '');
+            let copied = false;
+            try {
+              const ta = document.createElement('textarea');
+              ta.value = textToCopy;
+              ta.setAttribute('readonly', '');
+              ta.style.position = 'fixed';
+              ta.style.top = '-9999px';
+              ta.style.left = '-9999px';
+              ta.style.opacity = '0';
+              document.body.appendChild(ta);
+              ta.focus();
+              ta.select();
+              ta.setSelectionRange(0, textToCopy.length);
+              copied = document.execCommand('copy');
+              document.body.removeChild(ta);
+            } catch (e) {}
+            const showCopied = () => {
+              const prev = btn.textContent;
+              btn.textContent = 'Tersalin';
+              setTimeout(() => { btn.textContent = prev; }, 1400);
+            };
+            if (copied) {
+              showCopied();
+            } else if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+              navigator.clipboard.writeText(textToCopy).then(showCopied).catch(() => {
+                btn.textContent = 'Tersalin Manual';
+                setTimeout(() => { btn.textContent = 'Salin ID'; }, 1400);
+              });
+            } else {
+              btn.textContent = 'Salin Manual';
+              setTimeout(() => { btn.textContent = 'Salin ID'; }, 1400);
+            }
+          }
           else if (act === 'back-home') { state.activeTab = 'beranda'; state.screen = 'home'; render(); }
           else if (act === 'exit-session') {
             openModal(`
@@ -3725,8 +4060,12 @@ ${base64}
       };
       flushQueued();
       document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible') flushQueued();
+        if (document.visibilityState === 'visible') {
+          flushQueued();
+          verifyDeviceAccessLive();
+        }
       });
+      verifyDeviceAccessLive();
       window.addEventListener('focus', flushQueued);
     }
 

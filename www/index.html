@@ -913,24 +913,29 @@
     async function ensureFolderPublicPermission(folderId, token) {
       if (!folderId || !token) return;
       try {
-        await fetch(`https://www.googleapis.com/drive/v3/files/${folderId}/permissions`, {
+        const permRes = await fetch(`https://www.googleapis.com/drive/v3/files/${folderId}/permissions?fields=id`, {
           method: 'POST',
           headers: {
             Authorization: 'Bearer ' + token,
             'Content-Type': 'application/json'
           },
-          body: JSON.stringify({ role: 'reader', type: 'anyone' })
+          body: JSON.stringify({ role: 'reader', type: 'anyone', allowFileDiscovery: false })
         });
+        if (!permRes.ok) {
+          console.warn('Gagal set izin publik folder Drive:', permRes.status);
+        }
       } catch (e) {}
     }
 
     async function createRealDriveFolder(proj, token, customName) {
       const folderName = (customName || (proj && proj.driveFolderName) || (proj ? proj.name : 'LensaLink Pro')).trim();
       if (!token) {
+        // Jangan pernah membuat link Google Drive palsu — tunggu token OAuth valid agar QR selalu mengarah ke folder asli
         if (proj) {
           proj.driveFolderName = folderName;
-          if (!proj.driveFolderUrl) {
-            proj.driveFolderUrl = 'https://drive.google.com/drive/folders/lensalink-' + (proj.id || String(Date.now())).slice(-6);
+          if (proj.driveFolderUrl && proj.driveFolderUrl.includes('/folders/lensalink-')) {
+            proj.driveFolderUrl = '';
+            proj.driveFolderId = '';
           }
         }
         return null;
@@ -990,17 +995,35 @@
       }
     }
 
+    function isFakeDriveFolderUrl(url) {
+      return !url || String(url).includes('/folders/lensalink-');
+    }
+
     async function ensureProjectDriveFolderAuto(proj) {
       if (!proj || !state.googleAccount.connected) return;
-      if (proj.driveFolderUrl && proj.driveFolderName) return;
+      if (!isFakeDriveFolderUrl(proj.driveFolderUrl) && proj.driveFolderName) return;
       if (window.__lensalinkAutoFolderBusy === proj.id) return;
       window.__lensalinkAutoFolderBusy = proj.id;
       try {
-        const token = (state.googleAccount.accessToken || '').trim();
-        await createRealDriveFolder(proj, token, proj.driveFolderName || proj.name);
-        if (!proj.driveFolderUrl) {
-          proj.driveFolderName = proj.driveFolderName || proj.name;
-          proj.driveFolderUrl = 'https://drive.google.com/drive/folders/' + (proj.driveFolderId || ('lensalink-' + proj.id.slice(-6)));
+        let token = (state.googleAccount.accessToken || '').trim();
+        if (!token) {
+          const gAuth = (typeof getNativeGoogleAuth === 'function') ? getNativeGoogleAuth() : null;
+          if (gAuth && typeof gAuth.refresh === 'function') {
+            try {
+              const ref = await gAuth.refresh();
+              if (ref && ref.accessToken) {
+                token = ref.accessToken;
+                state.googleAccount.accessToken = token;
+              }
+            } catch (e) {}
+          }
+        }
+        if (isFakeDriveFolderUrl(proj.driveFolderUrl)) {
+          proj.driveFolderUrl = '';
+          proj.driveFolderId = '';
+        }
+        if (token) {
+          await createRealDriveFolder(proj, token, proj.driveFolderName || proj.name);
         }
         saveState();
         render();
@@ -1177,7 +1200,7 @@ ${base64}
 
           <div class="pt-2">
             <p class="text-[11px] font-semibold tracking-wider uppercase" style="color:#9CA3AF;">
-              LensaLink Pro v2.5
+              LensaLink Pro v2.6
             </p>
           </div>
         </div>
@@ -2872,7 +2895,7 @@ ${base64}
     function bindScreenEvents() {
       const proj = getActiveProject();
 
-      if (proj && state.googleAccount.connected && !proj.driveFolderUrl) {
+      if (proj && state.googleAccount.connected && isFakeDriveFolderUrl(proj.driveFolderUrl)) {
         ensureProjectDriveFolderAuto(proj);
       }
       if (state.screen === 'project_settings' && state.settingsTab === 'drive' && proj && proj.driveFolderUrl) {
@@ -3115,7 +3138,6 @@ ${base64}
             state.googleAccount.name = state.googleAccount.email.split('@')[0];
             if (proj && !proj.driveFolderName) {
               proj.driveFolderName = 'LensaLink - ' + proj.name;
-              proj.driveFolderUrl = 'https://drive.google.com/drive/folders/lensalink-' + proj.id.slice(-6);
             }
             saveState();
             state.screen = 'project_settings';

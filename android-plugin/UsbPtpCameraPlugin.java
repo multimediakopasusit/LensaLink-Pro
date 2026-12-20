@@ -1673,12 +1673,13 @@ public class UsbPtpCameraPlugin extends Plugin {
             throw (lastErr != null ? lastErr : new Exception("Tidak bisa membuka port " + port));
         }
         sTvServerPort = boundPort;
-        sTvServerSocket = ss;
+        final ServerSocket serverSock = ss;
+        sTvServerSocket = serverSock;
         sTvServerRunning = true;
         sTvServerThread = new Thread(() -> {
-            while (sTvServerRunning && !ss.isClosed()) {
+            while (sTvServerRunning && !serverSock.isClosed()) {
                 try {
-                    Socket client = ss.accept();
+                    final Socket client = serverSock.accept();
                     new Thread(() -> handleHttpClient(client), "LensaLink-TV-Client").start();
                 } catch (Exception e) {
                     if (!sTvServerRunning) break;

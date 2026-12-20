@@ -1194,27 +1194,56 @@ public class UsbPtpCameraPlugin extends Plugin {
                 .replace("\r", "\\r");
     }
 
+    private static boolean isPrivateLanIp(String ip) {
+        if (ip == null || ip.isEmpty()) return false;
+        if (ip.startsWith("192.168.") || ip.startsWith("10.")) return true;
+        if (ip.startsWith("172.")) {
+            String[] parts = ip.split("\\.");
+            if (parts.length >= 2) {
+                try {
+                    int second = Integer.parseInt(parts[1]);
+                    return second >= 16 && second <= 31;
+                } catch (Exception ignored) {}
+            }
+        }
+        return false;
+    }
+
     private static String findLocalIpAddress() {
-        String fallback = null;
+        String preferredLan = null;
+        String otherLan = null;
         try {
             Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
             for (NetworkInterface nif : Collections.list(ifaces)) {
                 if (!nif.isUp() || nif.isLoopback()) continue;
                 String name = nif.getName() != null ? nif.getName().toLowerCase() : "";
+                // Abaikan antarmuka seluler / VPN / virtual agar tidak menampilkan IP yang tak bisa diakses TV
+                if (name.startsWith("rmnet") || name.startsWith("ccmni") || name.startsWith("pdp")
+                        || name.startsWith("wwan") || name.startsWith("tun") || name.startsWith("ppp")
+                        || name.startsWith("dummy") || name.startsWith("v4-") || name.startsWith("ip_vti")
+                        || name.startsWith("sit") || name.startsWith("lo")) {
+                    continue;
+                }
                 boolean preferred = name.startsWith("wlan") || name.startsWith("ap")
                         || name.startsWith("swlan") || name.startsWith("softap")
                         || name.startsWith("tether") || name.startsWith("rndis")
-                        || name.startsWith("eth");
+                        || name.startsWith("eth") || name.startsWith("bridge");
                 for (InetAddress addr : Collections.list(nif.getInetAddresses())) {
                     if (addr.isLoopbackAddress() || !(addr instanceof Inet4Address)) continue;
                     String ip = addr.getHostAddress();
                     if (ip == null || ip.startsWith("169.254.") || ip.startsWith("127.")) continue;
-                    if (preferred) return ip;
-                    if (fallback == null) fallback = ip;
+                    if (preferred && isPrivateLanIp(ip)) {
+                        if (preferredLan == null) preferredLan = ip;
+                    } else if (preferred && preferredLan == null) {
+                        preferredLan = ip;
+                    } else if (isPrivateLanIp(ip) && otherLan == null) {
+                        otherLan = ip;
+                    }
                 }
             }
         } catch (Exception ignored) {}
-        return fallback != null ? fallback : "";
+        if (preferredLan != null) return preferredLan;
+        return otherLan != null ? otherLan : "";
     }
 
     private static volatile File sTvGalleryDir = null;
@@ -1514,7 +1543,7 @@ public class UsbPtpCameraPlugin extends Plugin {
             + "if(s.hasQr){var qsrc='/qr.png?v='+encodeURIComponent(s.qrVersion||'1');if(!lastHasQr||qrImg.src.indexOf(qsrc)<0){qrImg.src=qsrc;qrBigImg.src=qsrc;}card.style.display='block';qrBigImg.style.display='block';qrBigEmpty.style.display='none';lastHasQr=true;}"
             + "else{card.style.display='none';qrBigImg.style.display='none';qrBigEmpty.style.display='block';lastHasQr=false;}"
             + "}).catch(function(){}).finally(function(){pollBusy=false;});}"
-            + "poll();loadGallery(true);setInterval(poll,350);setInterval(function(){if(activeTab==='gallery')loadGallery(false);},1200);"
+            + "poll();loadGallery(true);setInterval(poll,500);setInterval(function(){if(activeTab==='gallery')loadGallery(false);},1500);"
             + "</script></body></html>";
     }
 
@@ -1538,15 +1567,27 @@ public class UsbPtpCameraPlugin extends Plugin {
     private static void handleHttpClient(Socket socket) {
         try {
             socket.setSoTimeout(5000);
+            try { socket.setTcpNoDelay(true); } catch (Exception ignored) {}
             InputStream in = socket.getInputStream();
             OutputStream out = socket.getOutputStream();
             BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
             String reqLine = reader.readLine();
             if (reqLine == null || reqLine.isEmpty()) return;
+            // Baca & buang seluruh header HTTP agar browser tidak mendapat TCP RST (ERR_CONNECTION_RESET)
+            int hCount = 0;
+            String hLine;
+            while (hCount < 100 && (hLine = reader.readLine()) != null && !hLine.isEmpty()) {
+                hCount++;
+            }
             String[] parts = reqLine.split(" ");
+            String method = parts.length >= 1 ? parts[0].toUpperCase() : "GET";
             String fullPath = parts.length >= 2 ? parts[1] : "/";
             int q = fullPath.indexOf('?');
             String path = q >= 0 ? fullPath.substring(0, q) : fullPath;
+            if ("OPTIONS".equals(method)) {
+                writeHttpResponse(out, "204 No Content", "text/plain", new byte[0]);
+                return;
+            }
 
             if ("/state.json".equals(path)) {
                 String json = "{"
@@ -1604,15 +1645,34 @@ public class UsbPtpCameraPlugin extends Plugin {
         }
     }
 
-    private synchronized void startTvHttpServer(int port) throws Exception {
-        if (sTvServerRunning && sTvServerSocket != null && !sTvServerSocket.isClosed() && sTvServerPort == port) {
-            return;
+    private synchronized int startTvHttpServer(int port) throws Exception {
+        if (sTvServerRunning && sTvServerSocket != null && !sTvServerSocket.isClosed()) {
+            return sTvServerPort;
         }
         stopTvHttpServer();
-        sTvServerPort = port;
-        ServerSocket ss = new ServerSocket();
-        ss.setReuseAddress(true);
-        ss.bind(new java.net.InetSocketAddress("0.0.0.0", port));
+        ServerSocket ss = null;
+        Exception lastErr = null;
+        int boundPort = port;
+        for (int p = port; p <= port + 5; p++) {
+            ServerSocket candidate = null;
+            try {
+                candidate = new ServerSocket();
+                candidate.setReuseAddress(true);
+                candidate.bind(new java.net.InetSocketAddress("0.0.0.0", p), 50);
+                ss = candidate;
+                boundPort = p;
+                break;
+            } catch (Exception e) {
+                lastErr = e;
+                if (candidate != null) {
+                    try { candidate.close(); } catch (Exception ignored) {}
+                }
+            }
+        }
+        if (ss == null) {
+            throw (lastErr != null ? lastErr : new Exception("Tidak bisa membuka port " + port));
+        }
+        sTvServerPort = boundPort;
         sTvServerSocket = ss;
         sTvServerRunning = true;
         sTvServerThread = new Thread(() -> {
@@ -1627,6 +1687,7 @@ public class UsbPtpCameraPlugin extends Plugin {
         }, "LensaLink-TV-Server");
         sTvServerThread.setDaemon(true);
         sTvServerThread.start();
+        return sTvServerPort;
     }
 
     private synchronized void stopTvHttpServer() {
@@ -1673,13 +1734,13 @@ public class UsbPtpCameraPlugin extends Plugin {
             }
         }
         try {
-            startTvHttpServer(port);
+            int actualPort = startTvHttpServer(port);
             String ip = findLocalIpAddress();
             JSObject ret = new JSObject();
             ret.put("running", true);
             ret.put("ip", ip);
-            ret.put("port", port);
-            ret.put("url", ip.isEmpty() ? "" : ("http://" + ip + ":" + port));
+            ret.put("port", actualPort);
+            ret.put("url", ip.isEmpty() ? "" : ("http://" + ip + ":" + actualPort));
             ret.put("galleryCount", getTvGalleryCount());
             ret.put("galleryIds", getTvGalleryIdsJsonArray());
             call.resolve(ret);

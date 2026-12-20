@@ -1,6 +1,6 @@
 {
   "name": "lensalink-pro",
-  "version": "4.4.0",
+  "version": "4.5.0",
   "description": "LensaLink Pro - Realtime Camera Tether, FTP Lokal & Google Drive Sync",
   "private": true,
   "scripts": {

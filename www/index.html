@@ -304,7 +304,7 @@
       { id: 'bw_classic', name: 'B&W Classic', sub: 'Preset Bawaan', badge: 'B&W CLASSIC', filterFn: (i) => `grayscale(${1 * i}) contrast(${1 + 0.24 * i}) brightness(${1 + 0.02 * i})` },
     ];
 
-    const APP_VERSION = 'v4.4';
+    const APP_VERSION = 'v4.5';
     const ADMIN_AUTH_KEY = 'lensalink_admin_authed_v1';
     const FB_AUTH_CACHE_KEY = 'lensalink_fb_auth_v1';
 
@@ -2356,7 +2356,9 @@ ${base64}
       const latestPhoto = proj.photos.length > 0 ? proj.photos[0] : null;
       const uploadedCount = proj.photos.filter(p => p.uploadedDrive).length;
       const col = state.monitorCollapse;
-      const tvUrl = `http://${state.camera.ftpIp || '192.168.4.166'}:8080`;
+      const tvIpReal = (state.camera.wifiIp && state.camera.wifiIp !== '192.168.1.105' ? state.camera.wifiIp : '') || (state.camera.ftpIp && state.camera.ftpIp !== '192.168.1.105' && state.camera.ftpIp !== '192.168.4.166' ? state.camera.ftpIp : '');
+      const tvPortReal = state.camera.tvPort || 8080;
+      const tvUrl = state.camera.tvUrl || (tvIpReal ? `http://${tvIpReal}:${tvPortReal}` : '');
 
       return `
         <div class="px-4 pt-4 pb-6 space-y-3.5">
@@ -2543,17 +2545,23 @@ ${base64}
               ${proj.tvDisplayEnabled ? `
                 <div class="rounded-2xl p-3.5 space-y-2.5" style="background-color:rgba(128,0,0,0.05); border:1px solid rgba(128,0,0,0.25);">
                   <p class="text-[11px] font-medium" style="color:#4B5563;">Ketik alamat ini di Browser Smart TV / Laptop:</p>
-                  <div class="rounded-xl bg-white px-3 py-2.5 border border-[#800000]/20">
-                    <span class="block font-mono text-[15px] font-extrabold select-all break-all leading-snug" style="color:#800000;">${escapeHtml(tvUrl)}</span>
-                  </div>
+                  ${tvUrl ? `
+                    <div class="rounded-xl bg-white px-3 py-2.5 border border-[#800000]/20">
+                      <span class="block font-mono text-[15px] font-extrabold select-all break-all leading-snug" style="color:#800000;">${escapeHtml(tvUrl)}</span>
+                    </div>
+                  ` : `
+                    <div class="rounded-xl bg-amber-50 px-3 py-2.5 border border-amber-300 text-[11px] font-semibold text-amber-800">
+                      ${escapeHtml(state.camera.tvError || 'IP Wi-Fi / Hotspot belum terdeteksi. Hubungkan HP ke Wi-Fi atau aktifkan Hotspot lalu ketuk Segarkan IP.')}
+                    </div>
+                  `}
                   <div class="flex items-center gap-2">
-                    <button data-action="copy-tv-url" class="flex-1 py-2.5 px-3.5 rounded-xl bg-[#800000] hover:bg-[#660000] text-white text-xs font-bold transition">Salin Alamat</button>
+                    <button data-action="copy-tv-url" ${tvUrl ? '' : 'disabled'} class="flex-1 py-2.5 px-3.5 rounded-xl bg-[#800000] hover:bg-[#660000] disabled:opacity-40 text-white text-xs font-bold transition">Salin Alamat</button>
                     <button data-action="detect-ip" class="py-2.5 px-3 rounded-xl bg-white border border-[#800000]/35 text-[#800000] text-xs font-bold flex items-center gap-1.5" aria-label="Segarkan IP">
                       <i data-lucide="refresh-cw" class="w-3.5 h-3.5 ${state.camera.detectingIp ? 'animate-spin' : ''}"></i>
                       <span>Segarkan IP</span>
                     </button>
                   </div>
-                  <p class="text-[11px] leading-relaxed" style="color:#6B7280;">Pastikan TV / Laptop dan HP terhubung di jaringan Wi-Fi atau Hotspot yang sama.</p>
+                  <p class="text-[11px] leading-relaxed" style="color:#6B7280;">Pastikan TV / Laptop dan HP terhubung di jaringan Wi-Fi atau Hotspot yang sama. Gunakan <span class="font-mono font-semibold">http://</span> (bukan https://).</p>
                 </div>
               ` : ''}
             `}
@@ -3414,9 +3422,17 @@ ${base64}
       try {
         if (forceStart) {
           const res = await nativePtp.startTvServer(payload);
-          if (res && res.ip) {
-            state.camera.wifiIp = res.ip;
-            state.camera.ftpIp = res.ip;
+          if (res) {
+            state.camera.tvRunning = Boolean(res.running);
+            state.camera.tvPort = res.port || 8080;
+            state.camera.tvError = '';
+            if (res.ip) {
+              state.camera.wifiIp = res.ip;
+              state.camera.ftpIp = res.ip;
+              state.camera.tvUrl = res.url || `http://${res.ip}:${state.camera.tvPort}`;
+            } else {
+              state.camera.tvUrl = '';
+            }
             saveState();
             render();
           }
@@ -3427,6 +3443,10 @@ ${base64}
           await nativePtp.updateTvState(payload);
         }
       } catch (e) {
+        state.camera.tvRunning = false;
+        state.camera.tvError = (e && e.message) ? String(e.message) : 'Server Layar TV gagal berjalan.';
+        saveState();
+        render();
         console.warn('TV server sync failed:', e);
       }
     }
@@ -3803,11 +3823,11 @@ ${base64}
             render();
           }
           else if (act === 'copy-tv-url') {
-            copyTextSafe(`http://${state.camera.ftpIp || '192.168.4.166'}:8080`);
+            if (state.camera.tvUrl) copyTextSafe(state.camera.tvUrl); else if (state.camera.wifiIp && state.camera.wifiIp !== '192.168.1.105') copyTextSafe(`http://${state.camera.wifiIp}:${state.camera.tvPort || 8080}`);
           }
           else if (act === 'import-preset') document.getElementById('presetImportInput').click();
           else if (act === 'toggle-compare') { state.compareHoldOriginal = !state.compareHoldOriginal; render(); }
-          else if (act === 'detect-ip') detectLocalNetworkIp(state.camera.networkSource);
+          else if (act === 'detect-ip') { detectLocalNetworkIp(state.camera.networkSource); if (proj && proj.tvDisplayEnabled) syncTvServerState(proj, true); }
           else if (act === 'toggle-ftp-pass') {
             const ipEl = document.getElementById('ftpIpInput');
             const portEl = document.getElementById('ftpPortInput');

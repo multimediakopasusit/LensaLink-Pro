@@ -54,7 +54,9 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Set;
@@ -728,7 +730,7 @@ public class UsbPtpCameraPlugin extends Plugin {
 
                     // 1. Cek Interrupt-IN endpoint untuk event Sony 0xC201 atau PTP 0x4002
                     if (epInt != null) {
-                        int n = conn.bulkTransfer(epInt, intBuf, intBuf.length, 35);
+                        int n = conn.bulkTransfer(epInt, intBuf, intBuf.length, 15);
                         if (n >= 12) {
                             ByteBuffer bb = ByteBuffer.wrap(intBuf, 0, n).order(ByteOrder.LITTLE_ENDIAN);
                             int len = bb.getInt();
@@ -747,14 +749,14 @@ public class UsbPtpCameraPlugin extends Plugin {
                             consecutiveErrors = 0;
                         }
                     } else {
-                        Thread.sleep(60);
+                        Thread.sleep(15);
                     }
 
                     // 2. Fallback polling SDIO_GetAllExtDevicePropInfo (0x9209) + cek properti 0xD215 (ObjectInMemory)
                     // Sony A7 III sering menandakan foto siap di RAM (0xFFFFC001) lewat 0xD215 tanpa event interrupt
                     if (!objectReady) {
                         synchronized (conn) {
-                            PtpResult propRes = ptpCommand(conn, epOut, epIn, SONY_OC_SDIO_GET_ALL_EXT_DEVICE_PROP_INFO, new int[]{}, 500);
+                            PtpResult propRes = ptpCommand(conn, epOut, epIn, SONY_OC_SDIO_GET_ALL_EXT_DEVICE_PROP_INFO, new int[]{}, 250);
                             if (propRes.responseCode == PTP_RC_OK) {
                                 consecutiveErrors = 0;
                                 sDiagPolls++; emitDiag(false);
@@ -779,7 +781,7 @@ public class UsbPtpCameraPlugin extends Plugin {
                         }
                         break;
                     }
-                    try { Thread.sleep(200); } catch (InterruptedException ignored) { break; }
+                    try { Thread.sleep(80); } catch (InterruptedException ignored) { break; }
                 }
             }
         }, "LensaLink-Sony-SDIO");
@@ -815,7 +817,7 @@ public class UsbPtpCameraPlugin extends Plugin {
                 sDiagFetchTry++; emitDiag(true);
                 String filename = null;
                 boolean isJpegFormat = false;
-                PtpResult infoRes = ptpCommand(conn, epOut, epIn, PTP_OC_GET_OBJECT_INFO, new int[]{handle}, 1200);
+                PtpResult infoRes = ptpCommand(conn, epOut, epIn, PTP_OC_GET_OBJECT_INFO, new int[]{handle}, 600);
                 sDiagLastCode = "i:0x" + Integer.toHexString(infoRes.responseCode);
                 if (infoRes.responseCode == PTP_RC_OK && infoRes.data != null && infoRes.data.length >= 6) {
                     int objFormat = (infoRes.data[4] & 0xFF) | ((infoRes.data[5] & 0xFF) << 8);
@@ -850,7 +852,9 @@ public class UsbPtpCameraPlugin extends Plugin {
                 }
 
                 sDiagFetchOk++; sDiagLastErr = "-"; emitDiag(true);
-                emitPhotoSafely(filename, objRes.data);
+                final String finalFilename = filename;
+                final byte[] finalBytes = objRes.data;
+                new Thread(() -> emitPhotoSafely(finalFilename, finalBytes), "LensaLink-Emit").start();
             } catch (Exception e) {
                 sDiagLastErr = e.getMessage() != null ? e.getMessage() : "err"; emitDiag(true);
                 Log.e(TAG, "Gagal menarik foto dari Sony SDIO PC Remote", e);
@@ -898,8 +902,9 @@ public class UsbPtpCameraPlugin extends Plugin {
         }
 
         PtpResult result = new PtpResult();
-        ByteArrayOutputStream dataStream = new ByteArrayOutputStream();
-        byte[] readBuf = new byte[65536];
+        byte[] directData = null;
+        ByteArrayOutputStream dataStream = null;
+        byte[] readBuf = new byte[131072];
 
         while (true) {
             int n = conn.bulkTransfer(epIn, readBuf, readBuf.length, timeoutMs);
@@ -913,17 +918,47 @@ public class UsbPtpCameraPlugin extends Plugin {
             hdr.getInt(); // txId
 
             if (type == PTP_CONTAINER_DATA) {
-                dataStream.write(readBuf, 12, n - 12);
-                int remaining = totalLen - n;
-                while (remaining > 0) {
-                    int r = conn.bulkTransfer(epIn, readBuf, Math.min(readBuf.length, remaining), timeoutMs);
-                    if (r <= 0) throw new IOException("PTP data read terputus.");
-                    dataStream.write(readBuf, 0, r);
-                    remaining -= r;
+                int payloadLen = totalLen - 12;
+                int firstChunk = n - 12;
+                if (payloadLen > 0 && payloadLen <= 64 * 1024 * 1024 && directData == null && dataStream == null) {
+                    directData = new byte[payloadLen];
+                    int copyLen = Math.min(firstChunk, payloadLen);
+                    if (copyLen > 0) System.arraycopy(readBuf, 12, directData, 0, copyLen);
+                    int offset = copyLen;
+                    int remaining = totalLen - n;
+                    while (remaining > 0) {
+                        int want = Math.min(readBuf.length, remaining);
+                        int r = conn.bulkTransfer(epIn, readBuf, want, timeoutMs);
+                        if (r <= 0) throw new IOException("PTP data read terputus.");
+                        int toCopy = Math.min(r, payloadLen - offset);
+                        if (toCopy > 0) {
+                            System.arraycopy(readBuf, 0, directData, offset, toCopy);
+                            offset += toCopy;
+                        }
+                        remaining -= r;
+                    }
+                } else {
+                    if (dataStream == null) {
+                        dataStream = new ByteArrayOutputStream(Math.max(payloadLen, 4096));
+                    }
+                    if (firstChunk > 0) dataStream.write(readBuf, 12, firstChunk);
+                    int remaining = totalLen - n;
+                    while (remaining > 0) {
+                        int r = conn.bulkTransfer(epIn, readBuf, Math.min(readBuf.length, remaining), timeoutMs);
+                        if (r <= 0) throw new IOException("PTP data read terputus.");
+                        dataStream.write(readBuf, 0, r);
+                        remaining -= r;
+                    }
                 }
             } else if (type == PTP_CONTAINER_RESPONSE) {
                 result.responseCode = code;
-                result.data = dataStream.toByteArray();
+                if (directData != null) {
+                    result.data = directData;
+                } else if (dataStream != null) {
+                    result.data = dataStream.toByteArray();
+                } else {
+                    result.data = new byte[0];
+                }
                 return result;
             } else {
                 throw new IOException("Tipe container PTP tidak terduga: " + type);
@@ -1182,6 +1217,180 @@ public class UsbPtpCameraPlugin extends Plugin {
         return fallback != null ? fallback : "";
     }
 
+    private static volatile File sTvGalleryDir = null;
+
+    private static class TvGalleryItem {
+        final String id;
+        final String name;
+        final String project;
+        final String mime;
+        final String fileName;
+        final long ts;
+        TvGalleryItem(String id, String name, String project, String mime, String fileName, long ts) {
+            this.id = id;
+            this.name = name;
+            this.project = project;
+            this.mime = mime;
+            this.fileName = fileName;
+            this.ts = ts;
+        }
+    }
+    private static final List<TvGalleryItem> sTvGallery = new ArrayList<>();
+
+    private File ensureTvGalleryDir() {
+        if (sTvGalleryDir == null) {
+            File dir = new File(getContext().getFilesDir(), "tv_gallery");
+            if (!dir.exists()) dir.mkdirs();
+            sTvGalleryDir = dir;
+        } else if (!sTvGalleryDir.exists()) {
+            sTvGalleryDir.mkdirs();
+        }
+        return sTvGalleryDir;
+    }
+
+    private static String makeSafeTvFileName(String id, String mime) {
+        String ext = (mime != null && mime.toLowerCase().contains("png")) ? ".png" : ".jpg";
+        String safe = (id == null ? "img" : id).replaceAll("[^a-zA-Z0-9_-]", "_");
+        if (safe.length() > 64) safe = safe.substring(0, 64);
+        int hash = id == null ? 0 : Math.abs(id.hashCode());
+        return safe + "_" + hash + ext;
+    }
+
+    private void pushTvPhotoToGallery(String id, String name, String project, String mime, byte[] bytes, long ts) {
+        if (bytes == null || bytes.length == 0 || id == null || id.isEmpty()) return;
+        String safeMime = (mime != null && !mime.isEmpty()) ? mime : "image/jpeg";
+        String fileName = makeSafeTvFileName(id, safeMime);
+        try {
+            File dir = ensureTvGalleryDir();
+            File outFile = new File(dir, fileName);
+            FileOutputStream fos = new FileOutputStream(outFile);
+            fos.write(bytes);
+            fos.flush();
+            fos.close();
+        } catch (Exception e) {
+            Log.w(TAG, "Gagal menyimpan foto galeri TV ke disk", e);
+            return;
+        }
+        long itemTs = ts > 0 ? ts : System.currentTimeMillis();
+        synchronized (sTvGallery) {
+            for (int i = 0; i < sTvGallery.size(); i++) {
+                if (id.equals(sTvGallery.get(i).id)) {
+                    sTvGallery.remove(i);
+                    break;
+                }
+            }
+            TvGalleryItem item = new TvGalleryItem(
+                    id,
+                    name != null ? name : "",
+                    project != null ? project : "",
+                    safeMime,
+                    fileName,
+                    itemTs
+            );
+            int insertAt = 0;
+            while (insertAt < sTvGallery.size() && sTvGallery.get(insertAt).ts > itemTs) {
+                insertAt++;
+            }
+            sTvGallery.add(insertAt, item);
+        }
+    }
+
+    private void removeTvPhotoFromGallery(String id) {
+        if (id == null || id.isEmpty()) return;
+        String removedFile = null;
+        synchronized (sTvGallery) {
+            for (int i = 0; i < sTvGallery.size(); i++) {
+                if (id.equals(sTvGallery.get(i).id)) {
+                    removedFile = sTvGallery.get(i).fileName;
+                    sTvGallery.remove(i);
+                    break;
+                }
+            }
+        }
+        if (removedFile != null && sTvGalleryDir != null) {
+            try {
+                File f = new File(sTvGalleryDir, removedFile);
+                if (f.exists()) f.delete();
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private void clearTvGallery() {
+        synchronized (sTvGallery) {
+            sTvGallery.clear();
+        }
+        try {
+            File dir = sTvGalleryDir != null ? sTvGalleryDir : ensureTvGalleryDir();
+            File[] files = dir.listFiles();
+            if (files != null) {
+                for (File f : files) {
+                    try { f.delete(); } catch (Exception ignored) {}
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private static TvGalleryItem findTvGalleryItem(String id) {
+        if (id == null || id.isEmpty()) return null;
+        synchronized (sTvGallery) {
+            for (TvGalleryItem item : sTvGallery) {
+                if (id.equals(item.id)) return item;
+            }
+        }
+        return null;
+    }
+
+    private static byte[] readTvGalleryBytes(TvGalleryItem item) {
+        if (item == null || sTvGalleryDir == null || item.fileName == null) return null;
+        File f = new File(sTvGalleryDir, item.fileName);
+        if (!f.exists() || !f.isFile()) return null;
+        try {
+            java.io.FileInputStream fis = new java.io.FileInputStream(f);
+            java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = fis.read(buf)) != -1) {
+                baos.write(buf, 0, n);
+            }
+            fis.close();
+            return baos.toByteArray();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static int getTvGalleryCount() {
+        synchronized (sTvGallery) {
+            return sTvGallery.size();
+        }
+    }
+
+    private static org.json.JSONArray getTvGalleryIdsJsonArray() {
+        org.json.JSONArray arr = new org.json.JSONArray();
+        synchronized (sTvGallery) {
+            for (TvGalleryItem item : sTvGallery) {
+                arr.put(item.id);
+            }
+        }
+        return arr;
+    }
+
+    private static String buildTvGalleryJson() {
+        StringBuilder sb = new StringBuilder("[");
+        synchronized (sTvGallery) {
+            for (int i = 0; i < sTvGallery.size(); i++) {
+                TvGalleryItem item = sTvGallery.get(i);
+                if (i > 0) sb.append(",");
+                sb.append("{\"id\":\"").append(jsonEscape(item.id))
+                  .append("\",\"name\":\"").append(jsonEscape(item.name))
+                  .append("\",\"project\":\"").append(jsonEscape(item.project))
+                  .append("\"}");
+            }
+        }
+        sb.append("]");
+        return sb.toString();
+    }
+
     private static String buildTvHtml() {
         return "<!DOCTYPE html><html lang=\"id\"><head><meta charset=\"UTF-8\">"
             + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
@@ -1189,7 +1398,12 @@ public class UsbPtpCameraPlugin extends Plugin {
             + "<style>"
             + "*{box-sizing:border-box;margin:0;padding:0;user-select:none}"
             + "html,body{width:100%;height:100%;background:#000;color:#fff;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;overflow:hidden}"
-            + "#stage{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#000}"
+            + "#topNav{position:fixed;top:14px;left:14px;z-index:40;display:flex;gap:6px;padding:5px;border-radius:999px;background:rgba(15,15,18,.82);border:1px solid rgba(255,255,255,.16);backdrop-filter:blur(10px)}"
+            + ".navBtn{border:0;background:transparent;color:#d1d5db;font-size:12px;font-weight:700;padding:7px 14px;border-radius:999px;cursor:pointer;transition:all .15s ease}"
+            + ".navBtn.active{background:#800000;color:#fff}"
+            + ".view{position:fixed;inset:0;display:none}"
+            + ".view.active{display:flex}"
+            + "#liveView{align-items:center;justify-content:center;background:#000}"
             + "#photo{max-width:100vw;max-height:100vh;width:auto;height:auto;object-fit:contain;display:none;transition:opacity .25s ease}"
             + "#empty{text-align:center;padding:24px;color:#d1d5db}"
             + "#empty .brand{color:#fff;font-size:28px;font-weight:800;letter-spacing:.5px;margin-bottom:8px}"
@@ -1200,37 +1414,107 @@ public class UsbPtpCameraPlugin extends Plugin {
             + "#qrHead{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;color:#e5e7eb;font-size:9px;font-weight:800;letter-spacing:.6px}"
             + "#qrHead .btns{display:flex;gap:4px}"
             + "#qrHead button{width:20px;height:20px;border-radius:999px;border:1px solid #4b5563;background:#1f2937;color:#fff;font-size:13px;font-weight:700;line-height:1;cursor:pointer;display:flex;align-items:center;justify-content:center}"
-            + "#qrWrap{background:#fff;border-radius:10px;padding:6px;display:flex;align-items:center;justify-content:center;position:relative}"
+            + "#qrWrap{background:#fff;border-radius:10px;padding:6px;display:flex;align-items:center;justify-content:center}"
             + "#qrImg{width:100%;height:auto;display:block;border-radius:6px}"
             + "#qrFoot{margin-top:6px;text-align:center;color:#fca5a5;font-size:10px;font-weight:800;letter-spacing:.8px}"
+            + "#galleryView{flex-direction:column;background:#0a0a0c;padding:68px 18px 20px;overflow-y:auto}"
+            + "#galleryHead{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;gap:12px}"
+            + "#galleryTitle{font-size:18px;font-weight:800;color:#fff}"
+            + "#galleryCount{font-size:12px;font-weight:700;color:#fca5a5}"
+            + "#galleryGrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:12px;width:100%}"
+            + ".gItem{position:relative;aspect-ratio:4/3;background:#141418;border:1px solid #26262c;border-radius:12px;overflow:hidden;cursor:pointer}"
+            + ".gItem img{width:100%;height:100%;object-fit:cover;display:block}"
+            + ".gName{position:absolute;left:0;right:0;bottom:0;padding:6px 8px;background:linear-gradient(transparent,rgba(0,0,0,.85));font-size:10px;font-weight:600;color:#e5e7eb;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}"
+            + "#galleryEmpty{width:100%;text-align:center;color:#9ca3af;padding:60px 16px;font-size:14px}"
+            + "#qrView{flex-direction:column;align-items:center;justify-content:center;background:#fff;color:#111318;padding:68px 24px 24px;text-align:center;gap:16px}"
+            + "#qrBigTag{font-size:11px;font-weight:800;letter-spacing:2px;color:#800000;text-transform:uppercase}"
+            + "#qrBigTitle{font-size:26px;font-weight:800;color:#111318}"
+            + "#qrBigProj{font-size:14px;font-weight:600;color:#6b7280}"
+            + "#qrBigBox{width:min(360px,78vw);aspect-ratio:1/1;background:#fff;border:3px solid #800000;border-radius:24px;padding:16px;display:flex;align-items:center;justify-content:center;box-shadow:0 16px 40px rgba(128,0,0,.14)}"
+            + "#qrBigImg{width:100%;height:100%;object-fit:contain;display:none}"
+            + "#qrBigEmpty{font-size:13px;color:#6b7280;font-weight:600}"
+            + "#lightbox{position:fixed;inset:0;z-index:60;background:rgba(0,0,0,.95);display:none;flex-direction:column;align-items:center;justify-content:center;padding:18px;gap:12px}"
+            + "#lightbox.open{display:flex}"
+            + "#lbImg{max-width:94vw;max-height:78vh;object-fit:contain;border-radius:8px}"
+            + "#lbBar{display:flex;align-items:center;gap:10px}"
+            + ".lbBtn{padding:9px 18px;border-radius:999px;border:1px solid #4b5563;background:#1f2937;color:#fff;font-size:12px;font-weight:700;text-decoration:none;cursor:pointer}"
+            + ".lbBtn.primary{background:#800000;border-color:#800000}"
             + "</style></head><body>"
-            + "<div id=\"stage\">"
+            + "<div id=\"topNav\">"
+            + "<button type=\"button\" class=\"navBtn active\" data-tab=\"live\">Live</button>"
+            + "<button type=\"button\" class=\"navBtn\" data-tab=\"gallery\">Galeri <span id=\"navCount\"></span></button>"
+            + "<button type=\"button\" class=\"navBtn\" data-tab=\"qr\">QR Code</button>"
+            + "</div>"
+            + "<div id=\"liveView\" class=\"view active\">"
             + "<img id=\"photo\" alt=\"Live Photo\" />"
             + "<div id=\"empty\"><div class=\"badge\">LIVE TV DISPLAY</div><div class=\"brand\" id=\"projTitle\">LensaLink Pro</div><div class=\"sub\">Menunggu foto pertama masuk dari kamera...</div></div>"
-            + "</div>"
             + "<div id=\"qrCard\">"
             + "<div id=\"qrHead\"><span>GESER / UKURAN</span><div class=\"btns\"><button id=\"qrMinus\" type=\"button\">-</button><button id=\"qrPlus\" type=\"button\">+</button></div></div>"
             + "<div id=\"qrWrap\"><img id=\"qrImg\" alt=\"QR Download\" /></div>"
             + "<div id=\"qrFoot\">SCAN DOWNLOAD FOTO</div>"
+            + "</div></div>"
+            + "<div id=\"galleryView\" class=\"view\">"
+            + "<div id=\"galleryHead\"><div id=\"galleryTitle\">Semua Foto di Aplikasi</div><div id=\"galleryCount\">0 foto</div></div>"
+            + "<div id=\"galleryGrid\"></div>"
+            + "<div id=\"galleryEmpty\">Belum ada foto yang tersimpan di aplikasi.</div>"
+            + "</div>"
+            + "<div id=\"qrView\" class=\"view\">"
+            + "<div id=\"qrBigTag\">LENSALINK LIVE GALLERY</div>"
+            + "<div id=\"qrBigTitle\">Scan QR untuk Download Foto</div>"
+            + "<div id=\"qrBigProj\">LensaLink Pro</div>"
+            + "<div id=\"qrBigBox\"><img id=\"qrBigImg\" alt=\"QR Tamu\" /><div id=\"qrBigEmpty\">QR Code Google Drive belum aktif.</div></div>"
+            + "</div>"
+            + "<div id=\"lightbox\">"
+            + "<img id=\"lbImg\" alt=\"Preview\" />"
+            + "<div id=\"lbBar\"><a id=\"lbDl\" class=\"lbBtn primary\" download=\"photo.jpg\" href=\"#\">Download JPG</a><button id=\"lbClose\" class=\"lbBtn\" type=\"button\">Tutup</button></div>"
             + "</div>"
             + "<script>"
-            + "var lastId='';var lastHasQr=false;var qrScale=190;"
+            + "var lastId='';var lastGalKey='';var lastHasQr=false;var qrScale=190;var activeTab='live';"
             + "var card=document.getElementById('qrCard');var photo=document.getElementById('photo');var empty=document.getElementById('empty');"
-            + "var qrImg=document.getElementById('qrImg');var projTitle=document.getElementById('projTitle');"
+            + "var qrImg=document.getElementById('qrImg');var qrBigImg=document.getElementById('qrBigImg');var qrBigEmpty=document.getElementById('qrBigEmpty');"
+            + "var projTitle=document.getElementById('projTitle');var qrBigProj=document.getElementById('qrBigProj');"
+            + "var navCount=document.getElementById('navCount');var galCount=document.getElementById('galleryCount');"
+            + "var galGrid=document.getElementById('galleryGrid');var galEmpty=document.getElementById('galleryEmpty');"
+            + "var lb=document.getElementById('lightbox');var lbImg=document.getElementById('lbImg');var lbDl=document.getElementById('lbDl');"
+            + "document.getElementById('lbClose').onclick=function(){lb.classList.remove('open');};"
+            + "lb.onclick=function(e){if(e.target===lb)lb.classList.remove('open');};"
+            + "function switchTab(tab){activeTab=tab;"
+            + "document.querySelectorAll('.navBtn').forEach(function(b){b.classList.toggle('active',b.getAttribute('data-tab')===tab);});"
+            + "document.getElementById('liveView').classList.toggle('active',tab==='live');"
+            + "document.getElementById('galleryView').classList.toggle('active',tab==='gallery');"
+            + "document.getElementById('qrView').classList.toggle('active',tab==='qr');"
+            + "if(tab==='gallery')loadGallery(true);}"
+            + "document.querySelectorAll('.navBtn').forEach(function(b){b.onclick=function(){switchTab(b.getAttribute('data-tab'));};});"
             + "document.getElementById('qrMinus').onclick=function(e){e.stopPropagation();qrScale=Math.max(120,qrScale-24);card.style.width=qrScale+'px';};"
             + "document.getElementById('qrPlus').onclick=function(e){e.stopPropagation();qrScale=Math.min(420,qrScale+24);card.style.width=qrScale+'px';};"
             + "var dragging=false,ox=0,oy=0;"
             + "card.addEventListener('pointerdown',function(e){if(e.target.tagName==='BUTTON')return;dragging=true;var r=card.getBoundingClientRect();ox=e.clientX-r.left;oy=e.clientY-r.top;card.setPointerCapture(e.pointerId);});"
             + "card.addEventListener('pointermove',function(e){if(!dragging)return;var x=Math.max(8,Math.min(window.innerWidth-card.offsetWidth-8,e.clientX-ox));var y=Math.max(8,Math.min(window.innerHeight-card.offsetHeight-8,e.clientY-oy));card.style.left=x+'px';card.style.top=y+'px';card.style.right='auto';card.style.bottom='auto';});"
             + "card.addEventListener('pointerup',function(){dragging=false;});"
-            + "function poll(){fetch('/state.json?t='+Date.now(),{cache:'no-store'}).then(function(r){return r.json();}).then(function(s){"
-            + "if(s.projectName){projTitle.textContent=s.projectName;document.title=s.projectName+' — LensaLink Live TV';}"
-            + "if(s.hasPhoto&&s.photoId&&s.photoId!==lastId){lastId=s.photoId;var img=new Image();img.onload=function(){photo.src=img.src;photo.style.display='block';empty.style.display='none';};img.src='/latest.jpg?v='+encodeURIComponent(s.photoId);}"
+            + "var galBusy=false,pollBusy=false;"
+            + "function loadGallery(force){if(galBusy&&!force)return;galBusy=true;fetch('/gallery.json?t='+Date.now(),{cache:'no-store'}).then(function(r){return r.json();}).then(function(items){"
+            + "var key=items.map(function(x){return x.id;}).join(',');"
+            + "if(!force&&key===lastGalKey)return;lastGalKey=key;"
+            + "galCount.textContent=items.length+' foto';"
+            + "navCount.textContent=items.length>0?'('+items.length+')':'';"
+            + "if(!items.length){galGrid.innerHTML='';galEmpty.style.display='block';return;}"
+            + "galEmpty.style.display='none';galGrid.innerHTML='';"
+            + "items.forEach(function(it){var box=document.createElement('div');box.className='gItem';"
+            + "var im=document.createElement('img');im.loading='lazy';im.src='/photo/'+encodeURIComponent(it.id);im.alt=it.name||'Foto';"
+            + "var nm=document.createElement('div');nm.className='gName';nm.textContent=(it.project?('['+it.project+'] '):'')+(it.name||it.id);"
+            + "box.appendChild(im);box.appendChild(nm);"
+            + "box.onclick=function(){var u='/photo/'+encodeURIComponent(it.id);lbImg.src=u;lbDl.href=u;lbDl.download=(it.name||'foto.jpg');lb.classList.add('open');};"
+            + "galGrid.appendChild(box);});"
+            + "}).catch(function(){}).finally(function(){galBusy=false;});}"
+            + "function poll(){if(pollBusy)return;pollBusy=true;fetch('/state.json?t='+Date.now(),{cache:'no-store'}).then(function(r){return r.json();}).then(function(s){"
+            + "if(s.projectName){projTitle.textContent=s.projectName;qrBigProj.textContent='Projek: '+s.projectName;document.title=s.projectName+' — LensaLink Live TV';}"
+            + "if(typeof s.galleryCount==='number'){navCount.textContent=s.galleryCount>0?'('+s.galleryCount+')':'';}"
+            + "if(s.hasPhoto&&s.photoId&&s.photoId!==lastId){lastId=s.photoId;var img=new Image();img.onload=function(){photo.src=img.src;photo.style.display='block';empty.style.display='none';};img.src='/latest.jpg?v='+encodeURIComponent(s.photoId);if(activeTab==='gallery')loadGallery(true);}"
             + "else if(!s.hasPhoto){photo.style.display='none';empty.style.display='block';lastId='';}"
-            + "if(s.hasQr){if(!lastHasQr||s.qrVersion){qrImg.src='/qr.png?v='+encodeURIComponent(s.qrVersion||'1');}card.style.display='block';lastHasQr=true;}"
-            + "else{card.style.display='none';lastHasQr=false;}"
-            + "}).catch(function(){});}"
-            + "poll();setInterval(poll,1000);"
+            + "if(s.hasQr){var qsrc='/qr.png?v='+encodeURIComponent(s.qrVersion||'1');if(!lastHasQr||qrImg.src.indexOf(qsrc)<0){qrImg.src=qsrc;qrBigImg.src=qsrc;}card.style.display='block';qrBigImg.style.display='block';qrBigEmpty.style.display='none';lastHasQr=true;}"
+            + "else{card.style.display='none';qrBigImg.style.display='none';qrBigEmpty.style.display='block';lastHasQr=false;}"
+            + "}).catch(function(){}).finally(function(){pollBusy=false;});}"
+            + "poll();loadGallery(true);setInterval(poll,350);setInterval(function(){if(activeTab==='gallery')loadGallery(false);},1200);"
             + "</script></body></html>";
     }
 
@@ -1272,9 +1556,23 @@ public class UsbPtpCameraPlugin extends Plugin {
                         + "\"folderUrl\":\"" + jsonEscape(sTvFolderUrl) + "\","
                         + "\"qrVersion\":\"" + jsonEscape(sTvQrVersion) + "\","
                         + "\"hasPhoto\":" + (sTvPhotoBytes != null && sTvPhotoBytes.length > 0) + ","
-                        + "\"hasQr\":" + (sTvQrBytes != null && sTvQrBytes.length > 0)
+                        + "\"hasQr\":" + (sTvQrBytes != null && sTvQrBytes.length > 0) + ","
+                        + "\"galleryCount\":" + getTvGalleryCount()
                         + "}";
                 writeHttpResponse(out, "200 OK", "application/json; charset=utf-8", json.getBytes(StandardCharsets.UTF_8));
+            } else if ("/gallery.json".equals(path)) {
+                String gJson = buildTvGalleryJson();
+                writeHttpResponse(out, "200 OK", "application/json; charset=utf-8", gJson.getBytes(StandardCharsets.UTF_8));
+            } else if (path.startsWith("/photo/")) {
+                String pid = path.substring("/photo/".length());
+                try { pid = java.net.URLDecoder.decode(pid, "UTF-8"); } catch (Exception ignored) {}
+                TvGalleryItem item = findTvGalleryItem(pid);
+                byte[] imgBytes = readTvGalleryBytes(item);
+                if (item != null && imgBytes != null && imgBytes.length > 0) {
+                    writeHttpResponse(out, "200 OK", item.mime, imgBytes);
+                } else {
+                    writeHttpResponse(out, "404 Not Found", "text/plain", new byte[0]);
+                }
             } else if ("/latest.jpg".equals(path)) {
                 byte[] b = sTvPhotoBytes;
                 if (b != null && b.length > 0) {
@@ -1370,6 +1668,8 @@ public class UsbPtpCameraPlugin extends Plugin {
                 sTvPhotoMime = detectMimeFromDataUrl(raw);
                 sTvPhotoId = call.getString("photoId", String.valueOf(System.currentTimeMillis()));
                 sTvPhotoName = call.getString("photoName", "");
+                long sTs = call.getLong("ts", System.currentTimeMillis());
+                pushTvPhotoToGallery(sTvPhotoId, sTvPhotoName, sTvProjectName, sTvPhotoMime, pb, sTs);
             }
         }
         try {
@@ -1380,6 +1680,8 @@ public class UsbPtpCameraPlugin extends Plugin {
             ret.put("ip", ip);
             ret.put("port", port);
             ret.put("url", ip.isEmpty() ? "" : ("http://" + ip + ":" + port));
+            ret.put("galleryCount", getTvGalleryCount());
+            ret.put("galleryIds", getTvGalleryIdsJsonArray());
             call.resolve(ret);
         } catch (Exception e) {
             Log.e(TAG, "Gagal menjalankan TV HTTP server", e);
@@ -1397,11 +1699,29 @@ public class UsbPtpCameraPlugin extends Plugin {
 
     @PluginMethod
     public void updateTvState(PluginCall call) {
-        if (call.getData().has("projectName")) {
-            sTvProjectName = call.getString("projectName", "LensaLink Pro");
+        boolean galleryOnly = call.getData().has("galleryOnly") && Boolean.TRUE.equals(call.getBoolean("galleryOnly", false));
+        String itemProject = call.getData().has("projectName")
+                ? call.getString("projectName", "LensaLink Pro")
+                : sTvProjectName;
+        if (!galleryOnly && call.getData().has("projectName")) {
+            sTvProjectName = itemProject;
         }
         if (call.getData().has("folderUrl")) {
             sTvFolderUrl = call.getString("folderUrl", "");
+        }
+        if (call.getData().has("clearGallery") && Boolean.TRUE.equals(call.getBoolean("clearGallery", false))) {
+            clearTvGallery();
+        }
+        if (call.getData().has("removePhotoId")) {
+            String rid = call.getString("removePhotoId", "");
+            if (rid != null && !rid.isEmpty()) {
+                removeTvPhotoFromGallery(rid);
+                if (rid.equals(sTvPhotoId)) {
+                    sTvPhotoBytes = null;
+                    sTvPhotoId = "";
+                    sTvPhotoName = "";
+                }
+            }
         }
         if (call.getData().has("clearPhoto") && Boolean.TRUE.equals(call.getBoolean("clearPhoto", false))) {
             sTvPhotoBytes = null;
@@ -1413,10 +1733,17 @@ public class UsbPtpCameraPlugin extends Plugin {
             if (raw != null && !raw.isEmpty()) {
                 byte[] pb = decodeDataUrl(raw);
                 if (pb != null && pb.length > 0) {
-                    sTvPhotoBytes = pb;
-                    sTvPhotoMime = detectMimeFromDataUrl(raw);
-                    sTvPhotoId = call.getString("photoId", String.valueOf(System.currentTimeMillis()));
-                    sTvPhotoName = call.getString("photoName", "");
+                    String pid = call.getString("photoId", String.valueOf(System.currentTimeMillis()));
+                    String pname = call.getString("photoName", "");
+                    String pmime = detectMimeFromDataUrl(raw);
+                    long pts = call.getLong("ts", System.currentTimeMillis());
+                    pushTvPhotoToGallery(pid, pname, itemProject, pmime, pb, pts);
+                    if (!galleryOnly) {
+                        sTvPhotoBytes = pb;
+                        sTvPhotoMime = pmime;
+                        sTvPhotoId = pid;
+                        sTvPhotoName = pname;
+                    }
                 }
             }
         }

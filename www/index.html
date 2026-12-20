@@ -304,7 +304,7 @@
       { id: 'bw_classic', name: 'B&W Classic', sub: 'Preset Bawaan', badge: 'B&W CLASSIC', filterFn: (i) => `grayscale(${1 * i}) contrast(${1 + 0.24 * i}) brightness(${1 + 0.02 * i})` },
     ];
 
-    const APP_VERSION = 'v3.7';
+    const APP_VERSION = 'v4.0';
     const ADMIN_AUTH_KEY = 'lensalink_admin_authed_v1';
     const FB_AUTH_CACHE_KEY = 'lensalink_fb_auth_v1';
 
@@ -315,7 +315,21 @@
     };
 
     function isAdminAuthed() {
-      try { return sessionStorage.getItem(ADMIN_AUTH_KEY) === '1'; } catch (e) { return false; }
+      try {
+        return localStorage.getItem(ADMIN_AUTH_KEY) === '1' || sessionStorage.getItem(ADMIN_AUTH_KEY) === '1';
+      } catch (e) { return false; }
+    }
+
+    function setAdminAuthed(val) {
+      try {
+        if (val) {
+          localStorage.setItem(ADMIN_AUTH_KEY, '1');
+          sessionStorage.setItem(ADMIN_AUTH_KEY, '1');
+        } else {
+          localStorage.removeItem(ADMIN_AUTH_KEY);
+          sessionStorage.removeItem(ADMIN_AUTH_KEY);
+        }
+      } catch (e) {}
     }
 
     function isFirebaseConfigured() {
@@ -559,7 +573,7 @@
       if (!isFirebaseConfigured() || !isAdminAuthed()) return;
       const cached = readFbAuthCache();
       if (!cached || cached.deviceId !== state.deviceId || (!cached.idToken && !cached.refreshToken)) {
-        try { sessionStorage.removeItem(ADMIN_AUTH_KEY); } catch (e) {}
+        setAdminAuthed(false)
         state.screen = 'account_login';
         render();
         return;
@@ -583,7 +597,7 @@
         const devStatus = String(fbFieldValue(devFields, 'status') || 'pending').toLowerCase();
         writeFbAuthCache({ ...cached, idToken: token, status: devStatus });
         if (devStatus !== 'active') {
-          try { sessionStorage.removeItem(ADMIN_AUTH_KEY); } catch (e) {}
+          setAdminAuthed(false)
           state.screen = 'account_login';
           window.__lensalinkLoginErr = devStatus === 'pending'
             ? `Perangkat menunggu persetujuan developer. (ID: ${state.deviceId})`
@@ -791,11 +805,12 @@
           const validScreens = ['account_login', 'home', 'project_detail', 'project_settings', 'connect_camera', 'live_session', 'lainnya'];
           let restoredNav = null;
           try {
-            const sNav = sessionStorage.getItem('lensalink_last_nav_v1');
+            const sNav = localStorage.getItem('lensalink_last_nav_v1') || sessionStorage.getItem('lensalink_last_nav_v1');
             if (sNav) restoredNav = JSON.parse(sNav);
           } catch (e) {}
-          if (isAdminAuthed() && restoredNav && validScreens.includes(restoredNav.screen)) {
-            merged.screen = restoredNav.screen;
+          if (isAdminAuthed() && restoredNav && validScreens.includes(restoredNav.screen) && restoredNav.screen !== 'account_login') {
+            // Simpan konteks menu terakhir, dan langsung tampilkan halaman pembuka "Sentuh untuk Memulai" (tanpa login Google ulang)
+            merged.screen = 'account_login';
             if (restoredNav.activeTab) merged.activeTab = restoredNav.activeTab;
             if (['drive', 'preset', 'kompresi'].includes(restoredNav.settingsTab)) merged.settingsTab = restoredNav.settingsTab;
             if (restoredNav.activeProjectId && merged.projects.some(p => p.id === restoredNav.activeProjectId)) {
@@ -1396,6 +1411,79 @@ ${base64}
       return { uploaded: false, mode: 'local' };
     }
 
+    async function refreshDriveTokenSilent() {
+      const gAuth = (typeof getNativeGoogleAuth === 'function') ? getNativeGoogleAuth() : null;
+      if (!gAuth || typeof gAuth.refresh !== 'function') return (state.googleAccount.accessToken || '').trim();
+      try {
+        const ref = await gAuth.refresh();
+        const t = (ref && (ref.accessToken || (ref.authentication && ref.authentication.accessToken))) || '';
+        if (t) {
+          state.googleAccount.accessToken = t;
+          saveState();
+          return t;
+        }
+      } catch (e) {}
+      return (state.googleAccount.accessToken || '').trim();
+    }
+
+    window.__lensalinkDriveRetryBusy = false;
+    async function retryPendingDriveUploads() {
+      if (window.__lensalinkDriveRetryBusy) return;
+      if (!navigator.onLine) return;
+      if (!state.googleAccount || (!state.googleAccount.connected && !(state.googleAccount.appsScriptUrl || '').trim())) return;
+      const pendingList = [];
+      (state.projects || []).forEach(p => {
+        if (!p || !p.driveAutoUpload || !Array.isArray(p.photos)) return;
+        p.photos.forEach(ph => {
+          if (ph && !ph.uploadedDrive && ph.processedUrl && String(ph.processedUrl).startsWith('data:image/')) {
+            pendingList.push({ proj: p, photo: ph });
+          }
+        });
+      });
+      if (pendingList.length === 0) return;
+
+      window.__lensalinkDriveRetryBusy = true;
+      let changed = false;
+      try {
+        // Pastikan token Google Drive segar jika kosong
+        if (state.googleAccount.connected && !(state.googleAccount.accessToken || '').trim()) {
+          await refreshDriveTokenSilent();
+        }
+        // Coba unggah ulang maksimal 5 foto per siklus agar tidak membebani HP
+        const batch = pendingList.slice(0, 5);
+        for (const item of batch) {
+          const { proj, photo } = item;
+          if (!proj.driveFolderId || isFakeDriveFolderUrl(proj.driveFolderUrl)) {
+            if (state.googleAccount.connected && state.googleAccount.accessToken) {
+              await ensureProjectDriveFolderAuto(proj);
+            }
+          }
+          let res = await uploadPhotoToRealDrive(photo.processedUrl, photo.name, proj);
+          if (!res.uploaded && state.googleAccount.connected) {
+            // Refresh token sekali lalu coba unggah ulang
+            const refreshed = await refreshDriveTokenSilent();
+            if (refreshed) {
+              res = await uploadPhotoToRealDrive(photo.processedUrl, photo.name, proj);
+            }
+          }
+          if (res && res.uploaded) {
+            photo.uploadedDrive = true;
+            changed = true;
+            if (typeof savePhotosToDB === 'function') {
+              try { savePhotosToDB(proj.id, proj.photos); } catch (e) {}
+            }
+          }
+        }
+        if (changed) {
+          saveState();
+          render();
+        }
+      } catch (e) {
+      } finally {
+        window.__lensalinkDriveRetryBusy = false;
+      }
+    }
+
     // =========================================================================
     // RENDER ROUTER
     // =========================================================================
@@ -1407,8 +1495,8 @@ ${base64}
           settingsTab: state.settingsTab,
           activeProjectId: state.activeProjectId
         });
-        sessionStorage.setItem('lensalink_last_nav_v1', snap);
         if (state.screen !== 'account_login') {
+          sessionStorage.setItem('lensalink_last_nav_v1', snap);
           localStorage.setItem('lensalink_last_nav_v1', snap);
         }
       } catch (e) {}
@@ -1476,12 +1564,19 @@ ${base64}
 
             <div class="w-full rounded-2xl p-5 text-center space-y-3.5" style="background-color:#F8F9FC; border:1px solid #E2E5EC;">
               <p id="loginErrorMsg" class="${window.__lensalinkLoginErr ? '' : 'hidden '}text-[11px] font-semibold text-left leading-relaxed" style="color:#B91C1C;">${escapeHtml(window.__lensalinkLoginErr || '')}</p>
-              <button type="button" data-action="google-app-login" id="googleAppLoginBtn" class="w-full py-3.5 px-4 rounded-xl font-bold text-sm flex items-center justify-center gap-2.5 transition-all" style="background-color:#800000; color:#FFFFFF;">
-                <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
-                  <path fill="#FFFFFF" d="M21.35 11.1h-9.17v2.73h6.51c-.33 3.81-3.5 5.44-6.5 5.44C8.36 19.27 5 16.25 5 12c0-4.1 3.2-7.27 7.2-7.27 3.09 0 4.9 1.97 4.9 1.97L19 4.72S16.56 2 12.1 2C6.42 2 2.03 6.8 2.03 12c0 5.05 4.13 10 10.22 10 5.35 0 9.25-3.67 9.25-9.09 0-1.15-.15-1.81-.15-1.81Z"/>
-                </svg>
-                <span>${isEn ? 'Sign in with Google' : 'Masuk dengan Google'}</span>
-              </button>
+              ${isAdminAuthed() && !window.__lensalinkLoginErr ? `
+                <button type="button" data-action="resume-last-screen" id="tapToStartBtn" class="welcome-tap-btn w-full py-3.5 px-4 rounded-xl font-bold text-sm tracking-wide flex items-center justify-center gap-2.5 transition-all" style="background-color:#800000; color:#FFFFFF;">
+                  <span>${isEn ? 'Tap to Start' : 'Sentuh untuk Memulai'}</span>
+                  <i data-lucide="arrow-right" class="w-4 h-4"></i>
+                </button>
+              ` : `
+                <button type="button" data-action="google-app-login" id="googleAppLoginBtn" class="w-full py-3.5 px-4 rounded-xl font-bold text-sm flex items-center justify-center gap-2.5 transition-all" style="background-color:#800000; color:#FFFFFF;">
+                  <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                    <path fill="#FFFFFF" d="M21.35 11.1h-9.17v2.73h6.51c-.33 3.81-3.5 5.44-6.5 5.44C8.36 19.27 5 16.25 5 12c0-4.1 3.2-7.27 7.2-7.27 3.09 0 4.9 1.97 4.9 1.97L19 4.72S16.56 2 12.1 2C6.42 2 2.03 6.8 2.03 12c0 5.05 4.13 10 10.22 10 5.35 0 9.25-3.67 9.25-9.09 0-1.15-.15-1.81-.15-1.81Z"/>
+                  </svg>
+                  <span>${isEn ? 'Sign in with Google' : 'Masuk dengan Google'}</span>
+                </button>
+              `}
               <div id="loginDeviceIdRow" class="${window.__lensalinkLoginErr ? '' : 'hidden '}pt-2 flex items-center justify-between gap-2 border-t" style="border-color:#E5E7EB;">
                 <span class="text-[10px] font-semibold" style="color:#6B7280;">ID: <strong style="color:#374151;">${escapeHtml(state.deviceId)}</strong></span>
                 <button type="button" data-action="copy-device-id" class="text-[10px] font-bold" style="color:#800000;">Salin ID</button>
@@ -2721,6 +2816,17 @@ ${base64}
       input.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
     }
 
+    function extractDriveFolderId(input) {
+      const raw = String(input || '').trim();
+      if (!raw) return '';
+      const mFolder = raw.match(/\/folders\/([a-zA-Z0-9_-]{10,})/);
+      if (mFolder && mFolder[1]) return mFolder[1];
+      const mId = raw.match(/[?&]id=([a-zA-Z0-9_-]{10,})/);
+      if (mId && mId[1]) return mId[1];
+      if (/^[a-zA-Z0-9_-]{12,}$/.test(raw) && !raw.includes('http')) return raw;
+      return '';
+    }
+
     function showFolderModal() {
       const proj = getActiveProject();
       if (!proj) return;
@@ -2787,11 +2893,22 @@ ${base64}
           </div>
 
           <div class="rounded-2xl p-3.5 space-y-2.5" style="background-color:#F8F9FC; border:1px solid #E2E5EC;">
-            <label for="folderNameInput" class="block text-xs font-bold" style="color:#111318;">Nama Folder Baru</label>
+            <label for="folderUrlInput" class="block text-xs font-bold" style="color:#111318;">Tempel URL Folder Google Drive</label>
+            <div class="flex items-center gap-2">
+              <input id="folderUrlInput" type="url" placeholder="https://drive.google.com/drive/folders/..." class="flex-1 min-w-0 px-3.5 py-2.5 rounded-xl text-xs outline-none" style="background-color:#FFFFFF; border:1px solid #D1D5DB; color:#111318;" />
+              <button id="useFolderUrlBtn" type="button" class="px-4 py-2.5 rounded-xl text-xs font-bold shrink-0" style="background-color:#800000; color:#FFFFFF;">
+                Pakai
+              </button>
+            </div>
+            <p id="folderUrlErr" class="hidden text-[11px] font-semibold" style="color:#B91C1C;"></p>
+          </div>
+
+          <div class="rounded-2xl p-3.5 space-y-2.5" style="background-color:#F8F9FC; border:1px solid #E2E5EC;">
+            <label for="folderNameInput" class="block text-xs font-bold" style="color:#111318;">Atau Buat Folder Baru</label>
             <div class="flex items-center gap-2">
               <input id="folderNameInput" type="text" placeholder="Contoh: Wedding_2026" class="flex-1 min-w-0 px-3.5 py-2.5 rounded-xl text-xs outline-none" style="background-color:#FFFFFF; border:1px solid #D1D5DB; color:#111318;" />
               <button id="saveFolderBtn" type="button" class="px-4 py-2.5 rounded-xl text-xs font-bold shrink-0" style="background-color:#800000; color:#FFFFFF;">
-                Simpan
+                Buat
               </button>
             </div>
           </div>
@@ -2803,6 +2920,57 @@ ${base64}
       `);
 
       document.getElementById('cancelFolderBtn').addEventListener('click', closeModal);
+
+      const submitFolderUrl = async () => {
+        const urlEl = document.getElementById('folderUrlInput');
+        const btnEl = document.getElementById('useFolderUrlBtn');
+        const errEl = document.getElementById('folderUrlErr');
+        const rawUrl = (urlEl ? urlEl.value : '').trim();
+        const folderId = extractDriveFolderId(rawUrl);
+        if (!folderId) {
+          if (errEl) {
+            errEl.textContent = 'URL folder Google Drive tidak valid. Pastikan link mengandung /folders/... atau ?id=...';
+            errEl.classList.remove('hidden');
+          }
+          if (urlEl) urlEl.focus();
+          return;
+        }
+        if (errEl) errEl.classList.add('hidden');
+        if (btnEl) { btnEl.disabled = true; btnEl.textContent = '...'; }
+
+        let folderName = proj.driveFolderName || proj.name || 'Folder Google Drive';
+        const cleanUrl = 'https://drive.google.com/drive/folders/' + folderId;
+        const activeToken = (state.googleAccount.accessToken || '').trim() || (state.googleAccount.connected ? await refreshDriveTokenSilent() : '');
+
+        if (activeToken) {
+          try {
+            const metaRes = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(folderId)}?fields=id,name,webViewLink,mimeType`, {
+              headers: { Authorization: 'Bearer ' + activeToken }
+            });
+            if (metaRes.ok) {
+              const meta = await metaRes.json();
+              if (meta && meta.name) folderName = meta.name;
+            }
+          } catch (e) {}
+          await ensureFolderPublicPermission(folderId, activeToken);
+        }
+
+        proj.driveFolderId = folderId;
+        proj.driveFolderName = folderName;
+        proj.driveFolderUrl = cleanUrl;
+        if (!Array.isArray(state.driveFoldersCache)) state.driveFoldersCache = [];
+        state.driveFoldersCache = [
+          { id: folderId, name: folderName, webViewLink: cleanUrl },
+          ...state.driveFoldersCache.filter(x => x.id !== folderId)
+        ];
+        saveState();
+        closeModal();
+        render();
+      };
+      const useUrlBtn = document.getElementById('useFolderUrlBtn');
+      const urlInputEl = document.getElementById('folderUrlInput');
+      if (useUrlBtn) useUrlBtn.addEventListener('click', submitFolderUrl);
+      if (urlInputEl) urlInputEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') submitFolderUrl(); });
 
       const submitNewFolder = async () => {
         const inputEl = document.getElementById('folderNameInput');
@@ -2818,16 +2986,7 @@ ${base64}
         }
         const created = await createRealDriveFolder(proj, token, fname);
         if (!created) {
-          const fakeId = 'local-' + Date.now().toString(36);
-          const url = 'https://drive.google.com/drive/folders/' + fakeId;
           proj.driveFolderName = fname;
-          proj.driveFolderId = '';
-          proj.driveFolderUrl = url;
-          if (!Array.isArray(state.driveFoldersCache)) state.driveFoldersCache = [];
-          state.driveFoldersCache = [
-            { id: '', name: fname, webViewLink: url },
-            ...state.driveFoldersCache.filter(x => x.name !== fname)
-          ];
         }
         saveState();
         closeModal();
@@ -3366,6 +3525,27 @@ ${base64}
         btn.addEventListener('click', async () => {
           const act = btn.getAttribute('data-action');
           if (act === 'open-new-project') showNewProjectModal();
+          else if (act === 'resume-last-screen') {
+            let targetNav = null;
+            try {
+              const rawNav = localStorage.getItem('lensalink_last_nav_v1') || sessionStorage.getItem('lensalink_last_nav_v1');
+              if (rawNav) targetNav = JSON.parse(rawNav);
+            } catch (e) {}
+            const validScreens = ['home', 'project_detail', 'project_settings', 'connect_camera', 'live_session', 'lainnya'];
+            if (targetNav && validScreens.includes(targetNav.screen)) {
+              state.screen = targetNav.screen;
+              if (targetNav.activeTab) state.activeTab = targetNav.activeTab;
+              if (['drive', 'preset', 'kompresi'].includes(targetNav.settingsTab)) state.settingsTab = targetNav.settingsTab;
+              if (targetNav.activeProjectId && state.projects.some(p => p.id === targetNav.activeProjectId)) {
+                state.activeProjectId = targetNav.activeProjectId;
+              }
+            } else {
+              state.activeTab = 'beranda';
+              state.screen = 'home';
+            }
+            render();
+            retryPendingDriveUploads();
+          }
           else if (act === 'google-app-login') {
             const btnEl = document.getElementById('googleAppLoginBtn');
             const errEl = document.getElementById('loginErrorMsg');
@@ -3384,7 +3564,7 @@ ${base64}
             }
             if (result.ok) {
               window.__lensalinkLoginErr = '';
-              try { sessionStorage.setItem(ADMIN_AUTH_KEY, '1'); } catch (e) {}
+              setAdminAuthed(true)
               state.activeTab = 'beranda';
               state.screen = 'home';
               render();
@@ -3749,7 +3929,7 @@ ${base64}
             `);
             document.getElementById('cancelResetBtn').addEventListener('click', closeModal);
             document.getElementById('confirmResetBtn').addEventListener('click', () => {
-              try { localStorage.removeItem('lensalink_pro_clean_v22'); } catch (e) {}
+              try { localStorage.removeItem('lensalink_pro_clean_v22'); localStorage.removeItem('lensalink_last_nav_v1'); sessionStorage.removeItem('lensalink_last_nav_v1'); } catch (e) {} setAdminAuthed(false);
               state = JSON.parse(JSON.stringify(defaultState));
               state.screen = 'account_login';
               state.activeTab = 'beranda';
@@ -4065,9 +4245,17 @@ ${base64}
         if (document.visibilityState === 'visible') {
           flushQueued();
           verifyDeviceAccessLive();
+          retryPendingDriveUploads();
         }
       });
+      window.addEventListener('online', () => {
+        retryPendingDriveUploads();
+      });
       verifyDeviceAccessLive();
+      setTimeout(() => retryPendingDriveUploads(), 2500);
+      setInterval(() => {
+        if (document.visibilityState === 'visible') retryPendingDriveUploads();
+      }, 12000);
       window.addEventListener('focus', flushQueued);
     }
 
